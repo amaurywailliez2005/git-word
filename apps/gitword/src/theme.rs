@@ -49,3 +49,14 @@ pub fn status_badge(st: gitword_store::Status) -> Option<(&'static str, Color32)
         Deleted => Some(("Supprimé", Color32::from_rgb(0xdc, 0x26, 0x26))),
     }
 }
+
+/// Couleur du statut choisi pour un document.
+pub fn doc_status_color(s: gitword_store::DocStatus) -> Color32 {
+    use gitword_store::DocStatus::*;
+    match s {
+        Brouillon => Color32::from_gray(140),
+        EnRelecture => Color32::from_rgb(0xd9, 0x77, 0x06),
+        Valide => Color32::from_rgb(0x16, 0xa3, 0x4a),
+        Envoye => Color32::from_rgb(0x25, 0x63, 0xeb),
+    }
+}

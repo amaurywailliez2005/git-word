@@ -105,6 +105,62 @@ pub enum Status {
     Deleted,
 }
 
+/// Où en est un document (choisi par l'utilisateur).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocStatus {
+    Brouillon,
+    EnRelecture,
+    Valide,
+    Envoye,
+}
+
+impl DocStatus {
+    pub const ALL: [DocStatus; 4] = [
+        DocStatus::Brouillon,
+        DocStatus::EnRelecture,
+        DocStatus::Valide,
+        DocStatus::Envoye,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DocStatus::Brouillon => "Brouillon",
+            DocStatus::EnRelecture => "En relecture",
+            DocStatus::Valide => "Validé",
+            DocStatus::Envoye => "Envoyé",
+        }
+    }
+}
+
+/// Ce qu'on retient des documents en plus de leurs versions : statut et renommages.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DocMeta {
+    #[serde(default)]
+    pub statuses: BTreeMap<String, DocStatus>,
+    /// Nouveau nom → ancien nom, pour suivre l'historique d'un document renommé.
+    #[serde(default)]
+    pub renamed_from: BTreeMap<String, String>,
+}
+
+impl DocMeta {
+    /// Le document `rel` dans la version `v`, en suivant ses anciens noms.
+    pub fn entry_in<'a>(&self, rel: &str, v: &'a Version) -> Option<&'a FileEntry> {
+        let mut name = rel;
+        for _ in 0..32 {
+            if let Some(e) = v.files.get(name) {
+                return Some(e);
+            }
+            name = self.renamed_from.get(name)?;
+        }
+        None
+    }
+
+    /// Vrai si `rel` est l'ancien nom d'un document renommé depuis.
+    pub fn is_old_name(&self, rel: &str) -> bool {
+        self.renamed_from.values().any(|o| o == rel)
+    }
+}
+
 /// L'historique d'un dossier.
 pub struct Store {
     root: PathBuf,
@@ -382,6 +438,75 @@ impl Store {
         Ok(())
     }
 
+    fn meta_path(&self) -> PathBuf {
+        self.dir.join("documents.json")
+    }
+
+    /// Statuts et renommages des documents.
+    pub fn meta(&self) -> DocMeta {
+        fs::read(self.meta_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_meta(&self, meta: &DocMeta) -> Result<()> {
+        let path = self.meta_path();
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(meta)?)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    /// Donne un statut à un document (`None` l'enlève).
+    pub fn set_status(&self, rel: &str, status: Option<DocStatus>) -> Result<()> {
+        let mut m = self.meta();
+        match status {
+            Some(s) => m.statuses.insert(rel.to_string(), s),
+            None => m.statuses.remove(rel),
+        };
+        self.set_meta(&m)
+    }
+
+    /// Renomme un document dans le dossier en gardant le lien avec son historique.
+    pub fn rename_document(&self, old: &str, new: &str) -> Result<()> {
+        let (from, to) = (self.root.join(old), self.root.join(new));
+        if to.exists() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("« {new} » existe déjà"),
+            )));
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&from, &to)?;
+        let mut m = self.meta();
+        if let Some(s) = m.statuses.remove(old) {
+            m.statuses.insert(new.to_string(), s);
+        }
+        m.renamed_from.insert(new.to_string(), old.to_string());
+        self.set_meta(&m)
+    }
+
+    /// Met un document à la corbeille : il quitte le dossier mais reste dans l'historique
+    /// (et une copie est gardée dans `.gitword/corbeille`).
+    pub fn trash_document(&self, rel: &str) -> Result<()> {
+        let from = self.root.join(rel);
+        let bin = self.dir.join("corbeille");
+        fs::create_dir_all(&bin)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let to = bin.join(format!("{stamp}_{}", rel.replace(['/', '\\'], "_")));
+        if fs::rename(&from, &to).is_err() {
+            // Autre disque : copie puis suppression.
+            fs::copy(&from, &to)?;
+            fs::remove_file(&from)?;
+        }
+        Ok(())
+    }
+
     /// Les empreintes des images d'un document (pour compter les images ajoutées ou retirées).
     pub fn media_hashes(entry: &FileEntry) -> HashSet<String> {
         entry
@@ -587,5 +712,38 @@ mod tests {
             Status::Unchanged
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+
+    #[test]
+    fn renommer_et_corbeille() {
+        let root = std::env::temp_dir().join(format!("gw-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("A.doc"), b"un").unwrap();
+        let store = Store::init(&root).unwrap();
+        let v = store
+            .save("v1", "", &["A.doc".into()], &mut |_, _| {})
+            .unwrap();
+        store.set_status("A.doc", Some(DocStatus::Valide)).unwrap();
+        store.rename_document("A.doc", "B.doc").unwrap();
+        assert!(root.join("B.doc").exists() && !root.join("A.doc").exists());
+        let m = store.meta();
+        assert_eq!(m.statuses.get("B.doc"), Some(&DocStatus::Valide));
+        assert!(m.entry_in("B.doc", &v).is_some());
+        assert!(m.is_old_name("A.doc"));
+        store.trash_document("B.doc").unwrap();
+        assert!(!root.join("B.doc").exists());
+        assert_eq!(
+            fs::read_dir(root.join(STORE_DIR).join("corbeille"))
+                .unwrap()
+                .count(),
+            1
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

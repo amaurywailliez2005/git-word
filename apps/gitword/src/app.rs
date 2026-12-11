@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
-use gitword_store::{Status, Version};
+use gitword_store::{DocStatus, Status, Version};
 
 use crate::jobs::{self, DiffResult, FolderState, Job, Msg, Side};
 use crate::logo::logo;
@@ -15,6 +15,11 @@ use crate::theme::{ORANGE, ORANGE_DARK, status_badge};
 const REFRESH_EVERY: Duration = Duration::from_secs(3);
 
 struct TagDialog {
+    text: String,
+}
+
+struct RenameDialog {
+    rel: String,
     text: String,
 }
 
@@ -51,6 +56,9 @@ pub struct App {
     save_comment: String,
     tag_dialog: Option<TagDialog>,
     restore_dialog: Option<RestoreDialog>,
+    rename_dialog: Option<RenameDialog>,
+    /// Document à mettre à la corbeille (confirmation).
+    trash_dialog: Option<String>,
     notice: Option<(String, bool)>,
     /// L'écran d'accueil (les dossiers suivis) est affiché.
     show_home: bool,
@@ -163,6 +171,14 @@ impl App {
         self.state.as_ref().map_or(&[], |s| s.versions.as_slice())
     }
 
+    /// Le document `rel` dans une sauvegarde, en suivant ses anciens noms.
+    fn entry<'a>(&self, rel: &str, v: &'a Version) -> Option<&'a gitword_store::FileEntry> {
+        match &self.state {
+            Some(s) => s.meta.entry_in(rel, v),
+            None => v.files.get(rel),
+        }
+    }
+
     fn status_of(&self, rel: &str) -> Status {
         self.state
             .as_ref()
@@ -179,11 +195,11 @@ impl App {
         };
         match self.status_of(rel) {
             Status::Unchanged => {
-                let current = latest.files.get(rel).map(|e| e.hash.clone());
+                let current = self.entry(rel, latest).map(|e| e.hash.clone());
                 let older = versions
                     .iter()
                     .skip(1)
-                    .find(|v| v.files.get(rel).map(|e| e.hash.clone()) != current);
+                    .find(|v| self.entry(rel, v).map(|e| e.hash.clone()) != current);
                 match older {
                     Some(o) => (Side::Saved(o.id), Side::Saved(latest.id)),
                     None => (Side::Saved(latest.id), Side::Now),
@@ -317,9 +333,13 @@ fn version_label(v: &Version) -> String {
     let mut s = String::new();
     if let Some(t) = &v.tag {
         s.push_str(t);
-        s.push_str(" · ");
+        if v.name != *t {
+            s.push_str(" · ");
+            s.push_str(&v.name);
+        }
+    } else {
+        s.push_str(&v.name);
     }
-    s.push_str(&v.name);
     let d = date(v.created);
     // « Sauvegarde du 11/12/2026 12:14 » contient déjà sa date.
     if !v.name.contains(&d) {
@@ -378,6 +398,12 @@ impl eframe::App for App {
             });
             match action {
                 Some(crate::home::Action::Open(p)) => self.open_folder(&ctx, p),
+                Some(crate::home::Action::Renamed(old, new)) => {
+                    if self.folder.as_ref() == Some(&old) {
+                        self.folder = Some(new.clone());
+                        self.job = Some(jobs::analyse(&ctx, new, true));
+                    }
+                }
                 Some(crate::home::Action::Add) => {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         self.open_folder(&ctx, p);
@@ -530,7 +556,7 @@ impl App {
             self.documents_list(ui, ctx);
             if tracked {
                 ui.add_space(10.0);
-                self.history_list(ui);
+                self.history_list(ui, ctx);
             }
         });
     }
@@ -544,6 +570,7 @@ impl App {
                 .weak(),
         );
         // Documents présents, puis documents supprimés depuis la dernière sauvegarde.
+        let meta = &state.meta;
         let mut rows: Vec<(String, Status, bool)> = state
             .scan
             .files
@@ -569,6 +596,10 @@ impl App {
         );
         // Les documents modifiés, nouveaux ou supprimés d'abord : on les voit tout de suite.
         rows.sort_by_key(|(_, s, _)| *s == Status::Unchanged);
+        let doc_statuses: Vec<Option<DocStatus>> = rows
+            .iter()
+            .map(|(r, _, _)| meta.statuses.get(r).copied())
+            .collect();
         let mut clicked = None;
         let row_h = 26.0;
         egui::ScrollArea::vertical()
@@ -576,7 +607,8 @@ impl App {
             .max_height(ui.available_height() * 0.55)
             .auto_shrink([false, true])
             .show_rows(ui, row_h, rows.len(), |ui, range| {
-                for (rel, st, open) in &rows[range] {
+                for (i, (rel, st, open)) in rows[range.clone()].iter().enumerate() {
+                    let doc_status = doc_statuses[range.start + i];
                     ui.horizontal(|ui| {
                         let sel = self.selected.as_deref() == Some(rel.as_str());
                         let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -593,6 +625,8 @@ impl App {
                         r.on_hover_text(rel.as_str());
                         if let Some((t, c)) = status_badge(*st) {
                             badge(ui, t, c);
+                        } else if let Some(d) = doc_status {
+                            badge(ui, d.label(), crate::theme::doc_status_color(d));
                         }
                         if *open {
                             ui.label(RichText::new("✎").color(ORANGE_DARK))
@@ -606,7 +640,38 @@ impl App {
         }
     }
 
-    fn history_list(&mut self, ui: &mut egui::Ui) {
+    fn history_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let trashed = self.state.as_ref().map(|s| s.trashed()).unwrap_or_default();
+        if !trashed.is_empty() {
+            let mut back = None;
+            egui::CollapsingHeader::new(
+                RichText::new(format!("CORBEILLE ({})", trashed.len()))
+                    .small()
+                    .strong()
+                    .weak(),
+            )
+            .id_salt("corbeille")
+            .show(ui, |ui| {
+                for rel in &trashed {
+                    ui.horizontal(|ui| {
+                        let name = rel.rsplit('/').next().unwrap_or(rel);
+                        ui.add(egui::Label::new(name).truncate())
+                            .on_hover_text(rel.as_str());
+                        if ui
+                            .add_enabled(!self.busy(), egui::Button::new("Restaurer").small())
+                            .on_hover_text("Remet sa dernière version sauvegardée dans le dossier")
+                            .clicked()
+                        {
+                            back = Some(rel.clone());
+                        }
+                    });
+                }
+            });
+            if let (Some(rel), Some(f)) = (back, self.folder.clone()) {
+                self.job = Some(jobs::untrash(ctx, f, rel));
+            }
+            ui.add_space(6.0);
+        }
         ui.label(
             RichText::new("HISTORIQUE DES VERSIONS")
                 .small()
@@ -622,7 +687,9 @@ impl App {
                         if let Some(t) = &v.tag {
                             badge(ui, t, Color32::from_rgb(0x7c, 0x3a, 0xed));
                         }
-                        ui.label(RichText::new(&v.name).strong());
+                        if v.tag.as_deref() != Some(v.name.as_str()) {
+                            ui.label(RichText::new(&v.name).strong());
+                        }
                     });
                     if !v.comment.is_empty() {
                         ui.label(RichText::new(&v.comment).italics());
@@ -697,6 +764,8 @@ impl App {
             .any(|f| f.relative == rel && f.open_in_word);
         let path = folder.join(&rel);
         let tracked = state.tracked;
+        let doc_status = state.meta.statuses.get(&rel).copied();
+        let mut status_request: Option<Option<DocStatus>> = None;
         let mut export_request: Option<(jobs::ExportKind, Side, bool)> = None;
 
         // En-tête : nom, état, actions.
@@ -718,6 +787,39 @@ impl App {
                 }
                 if ui.button("Afficher dans le dossier").clicked() {
                     let _ = reveal_in_folder(&path);
+                }
+            }
+            if tracked && status != Status::Deleted && !self.busy() {
+                let current = doc_status;
+                egui::ComboBox::from_id_salt("statut")
+                    .selected_text(current.map_or("Sans statut", |s| s.label()))
+                    .show_ui(ui, |ui| {
+                        let mut pick = current;
+                        ui.selectable_value(&mut pick, None, "Sans statut");
+                        for st in DocStatus::ALL {
+                            ui.selectable_value(&mut pick, Some(st), st.label());
+                        }
+                        if pick != current {
+                            status_request = Some(pick);
+                        }
+                    });
+                let can = !open_in_word;
+                let r = ui
+                    .add_enabled(can, egui::Button::new("Renommer…"))
+                    .on_disabled_hover_text("Ferme d'abord ce document dans Word.");
+                if r.clicked() {
+                    let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+                    self.rename_dialog = Some(RenameDialog {
+                        rel: rel.clone(),
+                        text: name,
+                    });
+                }
+                let r = ui
+                    .add_enabled(can, egui::Button::new("Corbeille"))
+                    .on_hover_text("Retire le document du dossier. Il reste dans l'historique et peut revenir.")
+                    .on_disabled_hover_text("Ferme d'abord ce document dans Word.");
+                if r.clicked() {
+                    self.trash_dialog = Some(rel.clone());
                 }
             }
             if tracked && !self.busy() {
@@ -748,6 +850,21 @@ impl App {
             }
         });
 
+        if let Some(st) = status_request
+            && let Some(store) = gitword_store::Store::open(&folder)
+        {
+            match store.set_status(&rel, st) {
+                Ok(()) => {
+                    if let Some(s) = &mut self.state {
+                        match st {
+                            Some(v) => s.meta.statuses.insert(rel.clone(), v),
+                            None => s.meta.statuses.remove(&rel),
+                        };
+                    }
+                }
+                Err(e) => self.notice = Some((format!("Statut non enregistré : {e}"), false)),
+            }
+        }
         if let Some((kind, side, review)) = export_request {
             self.start_export(ctx, &folder, &rel, kind, side, review);
         }
@@ -761,7 +878,7 @@ impl App {
         let versions: Vec<Version> = self
             .versions()
             .iter()
-            .filter(|v| v.files.contains_key(&rel))
+            .filter(|v| self.entry(&rel, v).is_some())
             .cloned()
             .collect();
         let mut options = vec![Side::Now];
@@ -922,6 +1039,101 @@ impl App {
             }
             if close {
                 self.tag_dialog = None;
+            }
+        }
+
+        if let Some(d) = &mut self.rename_dialog {
+            let mut close = false;
+            let mut go = None;
+            egui::Window::new("Renommer le document")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("Nouveau nom (l'historique suit le document) :");
+                    let r = ui.add(egui::TextEdit::singleline(&mut d.text).desired_width(320.0));
+                    let ext = d.rel.rsplit_once('.').map_or("", |(_, e)| e);
+                    let mut name = d.text.trim().to_string();
+                    if !ext.is_empty()
+                        && !name
+                            .to_ascii_lowercase()
+                            .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+                    {
+                        name = format!("{name}.{ext}");
+                    }
+                    let bad = name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                        || d.text.trim().is_empty();
+                    if bad && !d.text.trim().is_empty() {
+                        ui.colored_label(
+                            Color32::from_rgb(0xdc, 0x26, 0x26),
+                            "Ces caractères ne sont pas permis : / \\ : * ? \" < > |",
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        let ok = ui
+                            .add_enabled(
+                                !bad,
+                                egui::Button::new(RichText::new("Renommer").strong()),
+                            )
+                            .clicked()
+                            || (!bad
+                                && r.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if ok {
+                            let new = match d.rel.rsplit_once('/') {
+                                Some((dir, _)) => format!("{dir}/{name}"),
+                                None => name.clone(),
+                            };
+                            go = Some((d.rel.clone(), new));
+                        }
+                    });
+                });
+            if let (Some((old, new)), Some(f)) = (go, self.folder.clone()) {
+                if old != new {
+                    self.job = Some(jobs::rename(ctx, f, old, new.clone()));
+                    self.selected = Some(new);
+                    self.left = None;
+                    self.right = None;
+                }
+                close = true;
+            }
+            if close {
+                self.rename_dialog = None;
+            }
+        }
+
+        if let Some(rel) = self.trash_dialog.clone() {
+            let modified = self.status_of(&rel) != Status::Unchanged;
+            let mut close = false;
+            egui::Window::new("Mettre à la corbeille ?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!("« {rel} » sera retiré du dossier."));
+                    ui.label(if modified {
+                        "Ses changements sont d'abord sauvegardés. Tu pourras le restaurer depuis la corbeille, en bas à gauche."
+                    } else {
+                        "Il reste dans l'historique : tu pourras le restaurer depuis la corbeille, en bas à gauche."
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        if ui.button(RichText::new("Mettre à la corbeille").strong()).clicked()
+                            && let Some(f) = self.folder.clone()
+                        {
+                            self.job = Some(jobs::trash(ctx, f, rel.clone(), modified));
+                            self.selected = None;
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.trash_dialog = None;
             }
         }
 

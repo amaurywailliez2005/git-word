@@ -108,14 +108,7 @@ impl PageView {
         let (lc, rc) = (pages.left.changed.clone(), pages.right.changed.clone());
 
         ui.horizontal(|ui| {
-            if n == 0 {
-                ui.label(
-                    RichText::new(
-                        "Aucun paragraphe coloré : pas de changement visible dans le texte.",
-                    )
-                    .weak(),
-                );
-            } else {
+            if n > 0 {
                 if ui
                     .add_enabled(self.change > 0, egui::Button::new("◀ Précédent"))
                     .clicked()

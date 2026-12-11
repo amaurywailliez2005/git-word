@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use eframe::egui;
 use gitword_core::{Scan, scan_word_files};
 use gitword_diff::{Row, Summary};
-use gitword_store::{Status, Store, Version};
+use gitword_store::{DocMeta, Status, Store, Version};
 
 /// Tout ce qu'on sait d'un dossier après l'avoir analysé.
 pub struct FolderState {
@@ -19,9 +19,33 @@ pub struct FolderState {
     /// Sauvegardes, la plus récente d'abord.
     pub versions: Vec<Version>,
     pub status: BTreeMap<String, Status>,
+    /// Statuts et renommages des documents.
+    pub meta: DocMeta,
 }
 
 impl FolderState {
+    /// Documents présents dans une sauvegarde mais plus dans le dossier (hors anciens noms
+    /// de documents renommés) : la corbeille.
+    pub fn trashed(&self) -> Vec<String> {
+        let present: std::collections::HashSet<&str> = self
+            .scan
+            .files
+            .iter()
+            .map(|f| f.relative.as_str())
+            .collect();
+        let mut out: Vec<String> = self
+            .versions
+            .iter()
+            .flat_map(|v| v.files.keys())
+            .filter(|r| !present.contains(r.as_str()) && !self.meta.is_old_name(r))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        out.sort_by_key(|r| gitword_core::natural_key(r));
+        out
+    }
+
     pub fn changes(&self) -> usize {
         self.status
             .values()
@@ -112,16 +136,29 @@ pub fn analyse(ctx: &egui::Context, root: PathBuf, silent: bool) -> Job {
                         tracked: false,
                         versions: Vec::new(),
                         status: BTreeMap::new(),
+                        meta: DocMeta::default(),
                     });
                 };
+                let meta = store.meta();
                 let versions = store.versions().map_err(|e| e.to_string())?;
                 let listing = listing(&root, &scan);
-                let status = store.status(versions.first(), &listing);
+                let mut status = store.status(versions.first(), &listing);
+                // Un document renommé depuis la dernière sauvegarde : il est « modifié »
+                // (à sauvegarder sous son nouveau nom) et son ancien nom n'est pas « supprimé ».
+                for (new, old) in &meta.renamed_from {
+                    if status.get(new) == Some(&Status::Added) {
+                        status.insert(new.clone(), Status::Modified);
+                        if status.get(old) == Some(&Status::Deleted) {
+                            status.remove(old);
+                        }
+                    }
+                }
                 Ok(FolderState {
                     scan,
                     tracked: true,
                     versions,
                     status,
+                    meta,
                 })
             });
         let _ = tx.send(Msg::Folder(result));
@@ -168,9 +205,9 @@ pub fn save(
                 .map_err(|e| e.to_string())?;
             if let Some(t) = tag.filter(|t| !t.trim().is_empty()) {
                 store.set_tag(v.id, &t).map_err(|e| e.to_string())?;
-                return Ok(format!("« {} » sauvegardée comme {}", v.name, t.trim()));
+                return Ok(format!("{} créée", t.trim()));
             }
-            Ok(format!("Version « {} » sauvegardée", v.name))
+            Ok(format!("« {} » sauvegardée", v.name))
         })();
         let _ = tx.send(Msg::Saved(result));
     })
@@ -204,14 +241,15 @@ fn docx_bytes(
             std::fs::read(&path).map_err(|e| e.to_string())
         }
         Side::Saved(id) => {
+            let store = store.ok_or("historique introuvable")?;
+            let meta = store.meta();
             let Some(entry) = versions
                 .iter()
                 .find(|v| v.id == id)
-                .and_then(|v| v.files.get(rel))
+                .and_then(|v| meta.entry_in(rel, v))
             else {
                 return Ok(Vec::new());
             };
-            let store = store.ok_or("historique introuvable")?;
             store.rebuild(entry).map_err(|e| e.to_string())
         }
     }
@@ -529,6 +567,71 @@ pub fn extract_pdfs(ctx: &egui::Context, folders: Vec<PathBuf>, dest: PathBuf) -
     })
 }
 
+/// Sauvegarde tout le dossier si `modified` (avant une opération qui change un document).
+fn save_first(store: &Store, root: &Path, modified: bool, why: &str) -> Result<(), String> {
+    if !modified {
+        return Ok(());
+    }
+    let scan = scan_word_files(root, &mut |_| {}).map_err(|e| e.to_string())?;
+    let names: Vec<String> = scan.files.iter().map(|f| f.relative.clone()).collect();
+    store
+        .save(why, "Sauvegarde automatique", &names, &mut |_, _| {})
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Renomme un document (l'historique le suit).
+pub fn rename(ctx: &egui::Context, root: PathBuf, old: String, new: String) -> Job {
+    spawn(ctx, false, "Renommage…", move |tx| {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open(&root).ok_or("historique introuvable")?;
+            store
+                .rename_document(&old, &new)
+                .map_err(|e| e.to_string())?;
+            Ok(format!("« {old} » s'appelle maintenant « {new} »"))
+        })();
+        let _ = tx.send(Msg::Restored(result));
+    })
+}
+
+/// Met un document à la corbeille, après avoir sauvegardé l'état actuel s'il a changé.
+pub fn trash(ctx: &egui::Context, root: PathBuf, rel: String, modified: bool) -> Job {
+    spawn(ctx, false, "Mise à la corbeille…", move |tx| {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open(&root).ok_or("historique introuvable")?;
+            save_first(
+                &store,
+                &root,
+                modified,
+                &format!("Avant la suppression de « {rel} »"),
+            )?;
+            store.trash_document(&rel).map_err(|e| e.to_string())?;
+            Ok(format!("« {rel} » est dans la corbeille"))
+        })();
+        let _ = tx.send(Msg::Restored(result));
+    })
+}
+
+/// Ressort un document de la corbeille : sa dernière version sauvegardée.
+pub fn untrash(ctx: &egui::Context, root: PathBuf, rel: String) -> Job {
+    spawn(ctx, false, "Restauration…", move |tx| {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open(&root).ok_or("historique introuvable")?;
+            if root.join(&rel).exists() {
+                return Err(format!("« {rel} » existe déjà dans le dossier"));
+            }
+            let versions = store.versions().map_err(|e| e.to_string())?;
+            let (v, entry) = versions
+                .iter()
+                .find_map(|v| v.files.get(&rel).map(|e| (v, e)))
+                .ok_or("Ce document n'est dans aucune sauvegarde.")?;
+            store.restore(entry, &rel).map_err(|e| e.to_string())?;
+            Ok(format!("« {rel} » est revenu (version « {} »)", v.name))
+        })();
+        let _ = tx.send(Msg::Restored(result));
+    })
+}
+
 /// Remet un document comme dans une sauvegarde, après avoir sauvegardé l'état actuel s'il a changé.
 pub fn restore(
     ctx: &egui::Context,
@@ -554,10 +657,11 @@ pub fn restore(
                     .map_err(|e| e.to_string())?;
             }
             let versions = store.versions().map_err(|e| e.to_string())?;
+            let meta = store.meta();
             let entry = versions
                 .iter()
                 .find(|v| v.id == id)
-                .and_then(|v| v.files.get(&rel))
+                .and_then(|v| meta.entry_in(&rel, v))
                 .ok_or("Ce document n'existe pas dans cette version.")?;
             store.restore(entry, &rel).map_err(|e| e.to_string())?;
             Ok(format!("{rel} est revenu à « {label} »"))

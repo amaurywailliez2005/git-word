@@ -23,6 +23,8 @@ pub struct FolderInfo {
 /// Ce que l'utilisateur a demandé sur l'accueil.
 pub enum Action {
     Open(PathBuf),
+    /// Le dossier a été renommé (ancien chemin, nouveau chemin).
+    Renamed(PathBuf, PathBuf),
     Add,
     Extract(Vec<PathBuf>),
 }
@@ -33,6 +35,9 @@ pub struct Home {
     selected: BTreeSet<PathBuf>,
     info: HashMap<PathBuf, FolderInfo>,
     info_rx: Option<Receiver<Vec<(PathBuf, FolderInfo)>>>,
+    /// Renommage en cours : dossier et nouveau nom.
+    renaming: Option<(PathBuf, String)>,
+    rename_error: Option<String>,
 }
 
 impl Home {
@@ -167,6 +172,20 @@ impl Home {
                                         }
                                         let exists = info.as_ref().is_none_or(|i| i.exists);
                                         if ui
+                                            .add_enabled(
+                                                exists && !busy,
+                                                egui::Button::new("Renommer…"),
+                                            )
+                                            .clicked()
+                                        {
+                                            let name =
+                                                f.file_name().map_or_else(String::new, |n| {
+                                                    n.to_string_lossy().into_owned()
+                                                });
+                                            self.renaming = Some((f.clone(), name));
+                                            self.rename_error = None;
+                                        }
+                                        if ui
                                             .add_enabled(exists, egui::Button::new("Ouvrir"))
                                             .clicked()
                                         {
@@ -183,6 +202,10 @@ impl Home {
             self.folders.retain(|f| *f != r);
             self.selected.remove(&r);
             self.save();
+        }
+
+        if let Some(a) = self.rename_window(ui.ctx()) {
+            action = Some(a);
         }
 
         ui.separator();
@@ -210,6 +233,76 @@ impl Home {
             }
         });
         action
+    }
+}
+
+impl Home {
+    fn rename_window(&mut self, ctx: &egui::Context) -> Option<Action> {
+        let (path, text) = self.renaming.as_mut()?;
+        let (mut close, mut go) = (false, false);
+        egui::Window::new("Renommer le dossier")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("Nouveau nom du dossier (son historique le suit) :");
+                ui.add(egui::TextEdit::singleline(text).desired_width(320.0));
+                ui.label(
+                    RichText::new("Ferme d'abord les documents de ce dossier ouverts dans Word.")
+                        .small()
+                        .weak(),
+                );
+                if let Some(e) = &self.rename_error {
+                    ui.colored_label(egui::Color32::from_rgb(0xdc, 0x26, 0x26), e);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Annuler").clicked() {
+                        close = true;
+                    }
+                    if ui.button(RichText::new("Renommer").strong()).clicked() {
+                        go = true;
+                    }
+                });
+            });
+        let mut out = None;
+        if go {
+            let name = text.trim().to_string();
+            let target = path.with_file_name(&name);
+            if name.is_empty() || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+                self.rename_error = Some("Ce nom n'est pas permis.".into());
+            } else if target == *path {
+                close = true;
+            } else if target.exists() {
+                self.rename_error = Some(format!("« {name} » existe déjà à cet endroit."));
+            } else {
+                match std::fs::rename(&*path, &target) {
+                    Ok(()) => {
+                        let old = path.clone();
+                        for f in &mut self.folders {
+                            if *f == old {
+                                *f = target.clone();
+                            }
+                        }
+                        if self.selected.remove(&old) {
+                            self.selected.insert(target.clone());
+                        }
+                        self.save();
+                        self.info.clear();
+                        out = Some(Action::Renamed(old, target));
+                        close = true;
+                    }
+                    Err(e) => {
+                        self.rename_error = Some(format!(
+                            "Impossible de renommer (un document est peut-être ouvert) : {e}"
+                        ))
+                    }
+                }
+            }
+        }
+        if close {
+            self.renaming = None;
+        }
+        out
     }
 }
 
