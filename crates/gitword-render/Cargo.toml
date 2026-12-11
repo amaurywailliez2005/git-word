@@ -1,8 +1,18 @@
 [package]
 name = "gitword-render"
 version.workspace = true
-edition.workspace = true
 license.workspace = true
+edition.workspace = true
 rust-version.workspace = true
+description = "Git Word : met les pages d'un document Word en images, avec les briques de WordCraft"
 
 [dependencies]
+wordcraft-doc.workspace = true
+wordcraft-docx.workspace = true
+wordcraft-layout.workspace = true
+wordcraft-render.workspace = true
+zip.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+gitword-diff = { path = "../gitword-diff" }

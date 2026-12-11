@@ -41,6 +41,11 @@ pub struct App {
     diff_error: Option<String>,
     /// Taille et date du document au moment de la dernière comparaison.
     diff_stamp: Option<(u64, i128)>,
+    /// Les vraies pages côte à côte.
+    pages: crate::pageview::PageView,
+    pages_error: Option<String>,
+    /// Vrai : comparaison du texte seul ; faux : les pages.
+    text_mode: bool,
 
     save_name: String,
     save_comment: String,
@@ -105,7 +110,7 @@ impl App {
                         }
                         break;
                     }
-                    Msg::Diff(_) => {}
+                    Msg::Diff(_) | Msg::Pages(_) => {}
                 }
             }
         }
@@ -113,17 +118,24 @@ impl App {
             while let Ok(msg) = job.rx.try_recv() {
                 match msg {
                     Msg::Progress(p) => job.progress = p,
-                    Msg::Diff(r) => {
+                    Msg::Diff(r) => match r {
+                        // Le texte est prêt ; les pages suivent.
+                        Ok(d) => {
+                            self.diff = Some(d);
+                            self.diff_error = None;
+                        }
+                        Err(e) => {
+                            self.diff_job = None;
+                            self.diff = None;
+                            self.diff_error = Some(e);
+                            break;
+                        }
+                    },
+                    Msg::Pages(r) => {
                         self.diff_job = None;
                         match r {
-                            Ok(d) => {
-                                self.diff = Some(d);
-                                self.diff_error = None;
-                            }
-                            Err(e) => {
-                                self.diff = None;
-                                self.diff_error = Some(e);
-                            }
+                            Ok(p) => self.pages.set(p),
+                            Err(e) => self.pages_error = Some(e),
                         }
                         break;
                     }
@@ -182,6 +194,8 @@ impl App {
             return;
         };
         self.diff_stamp = stamp(&folder.join(rel));
+        self.pages.clear();
+        self.pages_error = None;
         self.diff_job = Some(jobs::diff(
             ctx,
             folder.clone(),
@@ -653,7 +667,7 @@ impl App {
         }
 
         ui.separator();
-        if self.diff_job.is_some() {
+        if self.diff_job.is_some() && self.diff.as_ref().is_none_or(|d| d.rel != rel) {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Comparaison…");
@@ -672,6 +686,9 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.text_mode, false, "Pages");
+            ui.selectable_value(&mut self.text_mode, true, "Texte seul");
+            ui.separator();
             ui.label(RichText::new(diff.summary.sentence()).strong());
         });
         ui.columns(2, |cols| {
@@ -692,7 +709,19 @@ impl App {
         if diff.summary.is_empty() {
             ui.label(RichText::new("Le texte et les images sont identiques entre ces deux versions (la mise en forme a peut-être changé).").weak());
         }
-        crate::diffview::show(ui, &diff.rows);
+        if self.text_mode {
+            crate::diffview::show(ui, &diff.rows);
+        } else if self.pages.is_for(&rel) {
+            self.pages.show(ui);
+        } else if let Some(e) = &self.pages_error {
+            ui.label(format!("Impossible d'afficher les pages : {e}"));
+            ui.label(RichText::new("Le mode « Texte seul » reste disponible.").weak());
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Mise en page des deux versions…");
+            });
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {

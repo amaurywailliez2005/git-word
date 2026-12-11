@@ -6,9 +6,14 @@ members = ["crates/*", "apps/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.90"
+rust-version = "1.95"
 
 [workspace.dependencies]
+# Rendu Word : briques de WordCraft (https://github.com/storytold/wordcraft), version figée.
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
 gitword-core = { path = "crates/gitword-core" }
 gitword-store = { path = "crates/gitword-store" }
 gitword-diff = { path = "crates/gitword-diff" }
@@ -17,6 +22,7 @@ gitword-update = { path = "crates/gitword-update" }
 eframe = "0.38"
 rfd = "0.18"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["tiff", "png"] }
 sha2 = "0.11"
 flate2 = "1"
 quick-xml = "0.42"

@@ -6,6 +6,7 @@ mod app;
 mod diffview;
 mod jobs;
 mod logo;
+mod pageview;
 mod system;
 mod theme;
 

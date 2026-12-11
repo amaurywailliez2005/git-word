@@ -9,6 +9,7 @@ rust-version.workspace = true
 gitword-core = { workspace = true }
 gitword-store = { workspace = true }
 gitword-diff = { workspace = true }
+gitword-render = { workspace = true }
 eframe = { workspace = true }
 rfd = { workspace = true }
 chrono = { workspace = true }

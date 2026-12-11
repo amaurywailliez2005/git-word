@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
 use gitword_core::{Scan, scan_word_files};
-use gitword_diff::{Para, Row, Summary};
+use gitword_diff::{Row, Summary};
 use gitword_store::{Status, Store, Version};
 
 /// Tout ce qu'on sait d'un dossier après l'avoir analysé.
@@ -51,6 +52,7 @@ pub enum Msg {
     Folder(Result<FolderState, String>),
     Saved(Result<String, String>),
     Diff(Result<DiffResult, String>),
+    Pages(Result<PagesResult, String>),
     Restored(Result<String, String>),
 }
 
@@ -184,20 +186,21 @@ pub fn tag(ctx: &egui::Context, root: PathBuf, id: u32, tag: String) -> Job {
     })
 }
 
-fn document_xml(
+/// Le .docx entier d'un côté de la comparaison (vide s'il n'existe pas de ce côté).
+fn docx_bytes(
     store: Option<&Store>,
     root: &Path,
     rel: &str,
     side: Side,
     versions: &[Version],
-) -> Result<Vec<Para>, String> {
-    let bytes = match side {
+) -> Result<Vec<u8>, String> {
+    match side {
         Side::Now => {
             let path = root.join(rel);
             if !path.exists() {
                 return Ok(Vec::new());
             }
-            gitword_store::read_current_part(&path, "word/document.xml")
+            std::fs::read(&path).map_err(|e| e.to_string())
         }
         Side::Saved(id) => {
             let Some(entry) = versions
@@ -208,16 +211,73 @@ fn document_xml(
                 return Ok(Vec::new());
             };
             let store = store.ok_or("historique introuvable")?;
-            store.part(entry, "word/document.xml")
+            store.rebuild(entry).map_err(|e| e.to_string())
         }
-    };
-    let bytes = bytes.map_err(|_| {
-        "La comparaison du texte n'est possible que pour les documents .docx (pas les anciens .doc).".to_string()
-    })?;
-    Ok(gitword_diff::paragraphs(&bytes))
+    }
 }
 
-/// Compare deux versions d'un document.
+fn xml_of(docx: &[u8]) -> Result<Vec<u8>, String> {
+    if docx.is_empty() {
+        return Ok(Vec::new());
+    }
+    gitword_render::document_xml(docx).map_err(|_| {
+        "La comparaison n'est possible que pour les documents .docx (pas encore les anciens .doc)."
+            .to_string()
+    })
+}
+
+/// Fond des paragraphes retirés ou modifiés (à gauche) et ajoutés ou modifiés (à droite).
+pub const REMOVED_FILL: [u8; 3] = [0xFF, 0xD2, 0xD2];
+pub const ADDED_FILL: [u8; 3] = [0xC8, 0xF0, 0xD0];
+
+fn hex(c: [u8; 3]) -> String {
+    format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+/// Un côté mis en page, avec les pages où il y a des changements.
+pub struct PagesSide {
+    pub laid: Option<Arc<gitword_render::Laid>>,
+    pub changed: Vec<usize>,
+}
+
+pub struct PagesResult {
+    pub rel: String,
+    pub left: PagesSide,
+    pub right: PagesSide,
+}
+
+fn lay_out(
+    docx: &[u8],
+    xml: &[u8],
+    slots: &[usize],
+    changed: &[usize],
+    fill: [u8; 3],
+) -> Result<PagesSide, String> {
+    if docx.is_empty() {
+        return Ok(PagesSide {
+            laid: None,
+            changed: Vec::new(),
+        });
+    }
+    let ordinals = changed
+        .iter()
+        .filter_map(|&i| slots.get(i).copied())
+        .collect();
+    let shaded = gitword_diff::shade_paragraphs(xml, &ordinals, &hex(fill));
+    let bytes = gitword_render::replace_document_xml(docx, &shaded)?;
+    let laid = gitword_render::Laid::open(&bytes)?;
+    let pages = if changed.is_empty() {
+        Vec::new()
+    } else {
+        laid.pages_with_color(fill)
+    };
+    Ok(PagesSide {
+        laid: Some(Arc::new(laid)),
+        changed: pages,
+    })
+}
+
+/// Compare deux versions d'un document : d'abord le texte (rapide), puis les vraies pages.
 pub fn diff(
     ctx: &egui::Context,
     root: PathBuf,
@@ -226,22 +286,76 @@ pub fn diff(
     right: Side,
     versions: Vec<Version>,
 ) -> Job {
+    let ctx2 = ctx.clone();
     spawn(ctx, false, "Comparaison…", move |tx| {
-        let result = (|| -> Result<DiffResult, String> {
-            let store = Store::open(&root);
-            let old = document_xml(store.as_ref(), &root, &rel, left, &versions)?;
-            let new = document_xml(store.as_ref(), &root, &rel, right, &versions)?;
-            let (rows, summary) = gitword_diff::compare(&old, &new, 2);
-            Ok(DiffResult {
-                rel,
-                left,
-                right,
-                rows,
-                summary,
-            })
+        let store = Store::open(&root);
+        let sides = (|| -> Result<_, String> {
+            let a = docx_bytes(store.as_ref(), &root, &rel, left, &versions)?;
+            let b = docx_bytes(store.as_ref(), &root, &rel, right, &versions)?;
+            let (xa, xb) = (xml_of(&a)?, xml_of(&b)?);
+            Ok((a, b, xa, xb))
         })();
-        let _ = tx.send(Msg::Diff(result));
+        let (a, b, xa, xb) = match sides {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.send(Msg::Diff(Err(e)));
+                return;
+            }
+        };
+        let (pa, sa) = gitword_diff::paragraphs_indexed(&xa);
+        let (pb, sb) = gitword_diff::paragraphs_indexed(&xb);
+        let (rows, summary) = gitword_diff::compare(&pa, &pb, 2);
+        let (ca, cb) = gitword_diff::changed_paragraphs(&pa, &pb);
+        let _ = tx.send(Msg::Diff(Ok(DiffResult {
+            rel: rel.clone(),
+            left,
+            right,
+            rows,
+            summary,
+        })));
+        ctx2.request_repaint();
+        // Les deux mises en page en parallèle.
+        let (l, r) = std::thread::scope(|s| {
+            let l = s.spawn(|| lay_out(&a, &xa, &sa, &ca, REMOVED_FILL));
+            let r = lay_out(&b, &xb, &sb, &cb, ADDED_FILL);
+            (
+                l.join()
+                    .unwrap_or_else(|_| Err("erreur de mise en page".into())),
+                r,
+            )
+        });
+        let result = match (l, r) {
+            (Ok(left), Ok(right)) => Ok(PagesResult { rel, left, right }),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        };
+        let _ = tx.send(Msg::Pages(result));
     })
+}
+
+/// Rend une page en image, hors de la fenêtre.
+pub fn render_page(
+    ctx: &egui::Context,
+    laid: Arc<gitword_render::Laid>,
+    page: usize,
+    scale: f32,
+    tx: Sender<(PageKey, Option<gitword_render::PageImage>)>,
+    key: PageKey,
+) {
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let img = laid.render(page, scale);
+        let _ = tx.send((key, img));
+        ctx.request_repaint();
+    });
+}
+
+/// Identifie une image de page : côté (0 gauche, 1 droite), page, largeur en pixels, génération.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageKey {
+    pub side: u8,
+    pub page: usize,
+    pub width: u32,
+    pub generation: u64,
 }
 
 /// Remet un document comme dans une sauvegarde, après avoir sauvegardé l'état actuel s'il a changé.

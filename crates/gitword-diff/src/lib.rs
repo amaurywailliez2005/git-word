@@ -38,6 +38,14 @@ impl Para {
 
 /// Lit les paragraphes de `word/document.xml`. Les paragraphes vides sans image sont ignorés.
 pub fn paragraphs(document_xml: &[u8]) -> Vec<Para> {
+    paragraphs_indexed(document_xml).0
+}
+
+/// Comme [`paragraphs`], avec pour chacun son rang parmi tous les paragraphes de premier niveau
+/// du XML (vides compris) : c'est ce rang que [`shade_paragraphs`] utilise.
+pub fn paragraphs_indexed(document_xml: &[u8]) -> (Vec<Para>, Vec<usize>) {
+    let mut ordinal = 0usize;
+    let mut slots = Vec::new();
     let mut reader = Reader::from_reader(document_xml);
     reader.config_mut().trim_text(false);
     let mut out = Vec::new();
@@ -50,8 +58,26 @@ pub fn paragraphs(document_xml: &[u8]) -> Vec<Para> {
         in_table: false,
         images: 0,
     };
+    // Les zones de texte sont écrites deux fois (mc:Choice et mc:Fallback, pour les vieux
+    // Word) : on ne lit pas la copie de secours, sinon leur texte compterait double.
+    let mut fallback = 0usize;
     loop {
-        match reader.read_event_into(&mut buf) {
+        let ev = reader.read_event_into(&mut buf);
+        match &ev {
+            Ok(Event::Start(e)) if e.name().as_ref() == "mc:Fallback" => fallback += 1,
+            Ok(Event::End(e)) if e.name().as_ref() == "mc:Fallback" => {
+                fallback = fallback.saturating_sub(1);
+            }
+            _ => {}
+        }
+        if fallback > 0 {
+            if matches!(ev, Ok(Event::Eof) | Err(_)) {
+                break;
+            }
+            buf.clear();
+            continue;
+        }
+        match ev {
             Ok(Event::Start(e)) => match e.name().as_ref() {
                 "w:tbl" => table_depth += 1,
                 "w:p" => {
@@ -71,6 +97,7 @@ pub fn paragraphs(document_xml: &[u8]) -> Vec<Para> {
             Ok(Event::Empty(e)) => match e.name().as_ref() {
                 "w:tab" if para_depth > 0 => cur.text.push('\t'),
                 "w:br" | "w:cr" if para_depth > 0 => cur.text.push(' '),
+                "w:p" if para_depth == 0 => ordinal += 1,
                 "pic:pic" => cur.images += 1,
                 _ => {}
             },
@@ -104,7 +131,9 @@ pub fn paragraphs(document_xml: &[u8]) -> Vec<Para> {
                                 images: 0,
                             },
                         );
+                        ordinal += 1;
                         if !p.text.trim().is_empty() || p.images > 0 {
+                            slots.push(ordinal - 1);
                             out.push(Para {
                                 text: p.text.trim().to_string(),
                                 ..p
@@ -119,7 +148,141 @@ pub fn paragraphs(document_xml: &[u8]) -> Vec<Para> {
         }
         buf.clear();
     }
-    out
+    (out, slots)
+}
+
+/// Les paragraphes qui diffèrent : (positions dans `old` retirées ou modifiées,
+/// positions dans `new` ajoutées ou modifiées).
+pub fn changed_paragraphs(old: &[Para], new: &[Para]) -> (Vec<usize>, Vec<usize>) {
+    let (mut o, mut n) = (Vec::new(), Vec::new());
+    for op in capture_diff_slices(Algorithm::Patience, old, new) {
+        match op {
+            DiffOp::Equal { .. } => {}
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => o.extend(old_index..old_index + old_len),
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => n.extend(new_index..new_index + new_len),
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                o.extend(old_index..old_index + old_len);
+                n.extend(new_index..new_index + new_len);
+            }
+        }
+    }
+    (o, n)
+}
+
+/// Colore le fond des paragraphes de premier niveau dont le rang est dans `ordinals`
+/// (`fill` en hexadécimal, ex. `FFD4D4`). Le reste du XML est recopié tel quel.
+pub fn shade_paragraphs(
+    document_xml: &[u8],
+    ordinals: &std::collections::BTreeSet<usize>,
+    fill: &str,
+) -> Vec<u8> {
+    use quick_xml::Writer;
+    use quick_xml::events::{BytesEnd, BytesStart};
+    if ordinals.is_empty() {
+        return document_xml.to_vec();
+    }
+    let shd = || {
+        let mut e = BytesStart::new("w:shd");
+        e.push_attribute(("w:val", "clear"));
+        e.push_attribute(("w:color", "auto"));
+        e.push_attribute(("w:fill", fill));
+        Event::Empty(e)
+    };
+    let mut reader = Reader::from_reader(document_xml);
+    reader.config_mut().trim_text(false);
+    let mut w = Writer::new(Vec::with_capacity(document_xml.len() + ordinals.len() * 64));
+    let mut buf = Vec::new();
+    let mut depth = 0usize; // profondeur des w:p
+    let mut ordinal = 0usize;
+    let mut pending = false; // paragraphe marqué qui attend son w:pPr
+    let mut in_ppr = false;
+    let mut ppr_depth = 0usize; // profondeur XML dans le w:pPr marqué
+    loop {
+        let ev = match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(ev) => ev.into_owned(),
+            Err(_) => return document_xml.to_vec(),
+        };
+        let mut out: Vec<Event> = Vec::new();
+        match &ev {
+            Event::Start(e) if e.name().as_ref() == "w:p" => {
+                if depth == 0 {
+                    pending = ordinals.contains(&ordinal);
+                    ordinal += 1;
+                }
+                depth += 1;
+                out.push(ev.clone());
+            }
+            Event::Empty(e) if e.name().as_ref() == "w:p" => {
+                if depth == 0 {
+                    ordinal += 1;
+                }
+                out.push(ev.clone());
+            }
+            Event::End(e) if e.name().as_ref() == "w:p" => {
+                depth = depth.saturating_sub(1);
+                if pending {
+                    // Paragraphe sans enfant : on lui donne ses propriétés.
+                    out.push(Event::Start(BytesStart::new("w:pPr")));
+                    out.push(shd());
+                    out.push(Event::End(BytesEnd::new("w:pPr")));
+                    pending = false;
+                }
+                out.push(ev.clone());
+            }
+            Event::Start(e) if pending && e.name().as_ref() == "w:pPr" => {
+                pending = false;
+                in_ppr = true;
+                ppr_depth = 0;
+                out.push(ev.clone());
+            }
+            Event::Empty(e) if pending && e.name().as_ref() == "w:pPr" => {
+                pending = false;
+                out.push(Event::Start(e.clone()));
+                out.push(shd());
+                out.push(Event::End(BytesEnd::new("w:pPr")));
+            }
+            Event::Start(_) | Event::Empty(_) if pending => {
+                pending = false;
+                out.push(Event::Start(BytesStart::new("w:pPr")));
+                out.push(shd());
+                out.push(Event::End(BytesEnd::new("w:pPr")));
+                out.push(ev.clone());
+            }
+            // Dans le w:pPr marqué : on remplace l'ombrage existant.
+            Event::Empty(e) if in_ppr && ppr_depth == 0 && e.name().as_ref() == "w:shd" => {}
+            Event::Start(_) if in_ppr => {
+                ppr_depth += 1;
+                out.push(ev.clone());
+            }
+            Event::End(e) if in_ppr && ppr_depth == 0 && e.name().as_ref() == "w:pPr" => {
+                in_ppr = false;
+                out.push(shd());
+                out.push(ev.clone());
+            }
+            Event::End(_) if in_ppr => {
+                ppr_depth = ppr_depth.saturating_sub(1);
+                out.push(ev.clone());
+            }
+            _ => out.push(ev.clone()),
+        }
+        for e in out {
+            if w.write_event(e).is_err() {
+                return document_xml.to_vec();
+            }
+        }
+        buf.clear();
+    }
+    w.into_inner()
 }
 
 /// Un morceau de texte d'une ligne modifiée ; `changed` = ajouté (à droite) ou retiré (à gauche).
@@ -355,6 +518,45 @@ fn split_words(s: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ignore_la_copie_de_secours() {
+        let xml = br#"<w:body><w:p><w:r><mc:AlternateContent><mc:Choice><w:p><w:r><w:t>Boite</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Boite</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body>"#;
+        let paras = super::paragraphs(xml);
+        assert_eq!(paras.len(), 1);
+        assert_eq!(paras[0].text, "Boite");
+    }
+
+    #[test]
+    fn ombrage_des_paragraphes() {
+        let xml = br#"<w:body><w:p><w:r><w:t>Un</w:t></w:r></w:p><w:p/><w:p><w:pPr><w:shd w:fill="00FF00"/><w:jc w:val="center"/></w:pPr><w:r><w:t>Deux</w:t></w:r></w:p><w:p><w:r><w:t>Trois</w:t></w:r></w:p></w:body>"#;
+        let (paras, slots) = super::paragraphs_indexed(xml);
+        assert_eq!(paras.len(), 3);
+        assert_eq!(slots, vec![0, 2, 3]);
+        let set = [0usize, 2].into_iter().collect();
+        let out = String::from_utf8(super::shade_paragraphs(xml, &set, "FFD4D4")).unwrap();
+        assert_eq!(out.matches("FFD4D4").count(), 2);
+        assert!(!out.contains("00FF00"));
+        assert!(out.contains(
+            r#"<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="FFD4D4"/></w:pPr><w:r>"#
+        ));
+        assert!(out.contains(r#"<w:jc w:val="center"/><w:shd"#));
+        assert!(out.contains("<w:p><w:r><w:t>Trois"));
+        // Le texte relu est identique.
+        assert_eq!(super::paragraphs(out.as_bytes()), paras);
+    }
+
+    #[test]
+    fn paragraphes_changes() {
+        let p = |t: &str| super::Para {
+            text: t.into(),
+            in_table: false,
+            images: 0,
+        };
+        let old = vec![p("a"), p("b"), p("c")];
+        let new = vec![p("a"), p("B"), p("c"), p("d")];
+        assert_eq!(super::changed_paragraphs(&old, &new), (vec![1], vec![1, 3]));
+    }
+
     use super::*;
 
     const DOC: &str = r#"<w:document><w:body>
