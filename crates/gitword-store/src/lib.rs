@@ -1,4 +1,591 @@
-//! Historique d'un dossier suivi, rangé dans `.gitword` (un dépôt Git).
-//! Étape 2 : sauvegarder, créer une version, restaurer (avec gix).
+//! Historique d'un dossier suivi, rangé dans le dossier caché `.gitword`.
+//!
+//! Chaque document Word (.docx) est un fichier zip : on range chacune de ses parties
+//! (texte, styles, images…) une seule fois, sous le nom de son empreinte SHA-256. Une
+//! sauvegarde où seul le texte change ne stocke donc que le texte, jamais les images
+//! une deuxième fois.
+//!
+//! ```text
+//! .gitword/
+//!   objects/ab/cdef…      une partie, compressée (D) ou telle quelle (R)
+//!   versions/000001.json  une sauvegarde : nom, commentaire, version, fichiers
+//! ```
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub use gitword_core::STORE_DIR;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    Zip(String),
+    Json(serde_json::Error),
+    NotFound(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "{e}"),
+            Error::Zip(e) => write!(f, "fichier Word illisible : {e}"),
+            Error::Json(e) => write!(f, "historique illisible : {e}"),
+            Error::NotFound(what) => write!(f, "introuvable : {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Error::Json(e)
+    }
+}
+impl From<zip::result::ZipError> for Error {
+    fn from(e: zip::result::ZipError) -> Self {
+        Error::Zip(e.to_string())
+    }
+}
+
+/// Une partie d'un document : `name` vide pour un fichier qui n'est pas un zip (.doc).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Part {
+    pub name: String,
+    pub hash: String,
+    /// Vrai si la partie était compressée dans le .docx d'origine.
+    pub deflated: bool,
+}
+
+/// Un document dans une sauvegarde.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    pub size: u64,
+    /// Date de modification au moment de la sauvegarde (nanosecondes depuis 1970).
+    pub mtime: i128,
+    /// Empreinte du fichier entier.
+    pub hash: String,
+    pub parts: Vec<Part>,
+}
+
+/// Une sauvegarde (l'équivalent d'un commit).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Version {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub comment: String,
+    /// Étiquette de version, par exemple « Version 2.0 ».
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Secondes depuis 1970.
+    pub created: i64,
+    pub files: BTreeMap<String, FileEntry>,
+}
+
+/// État d'un document par rapport à la dernière sauvegarde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Unchanged,
+    Modified,
+    Added,
+    Deleted,
+}
+
+/// L'historique d'un dossier.
+pub struct Store {
+    root: PathBuf,
+    dir: PathBuf,
+}
+
+impl Store {
+    /// L'historique du dossier, s'il existe déjà.
+    pub fn open(root: &Path) -> Option<Store> {
+        let dir = root.join(STORE_DIR);
+        dir.join("versions").is_dir().then(|| Store {
+            root: root.to_path_buf(),
+            dir,
+        })
+    }
+
+    /// Crée l'historique (vide) du dossier. Sous Windows, le dossier est masqué.
+    pub fn init(root: &Path) -> Result<Store> {
+        let dir = root.join(STORE_DIR);
+        fs::create_dir_all(dir.join("objects"))?;
+        fs::create_dir_all(dir.join("versions"))?;
+        fs::write(
+            dir.join("LISEZMOI.txt"),
+            "Ce dossier contient l'historique Git Word de ce dossier. Ne le supprimez pas.\n",
+        )?;
+        hide(&dir);
+        Ok(Store {
+            root: root.to_path_buf(),
+            dir,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Toutes les sauvegardes, de la plus récente à la plus ancienne.
+    pub fn versions(&self) -> Result<Vec<Version>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.dir.join("versions"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                out.push(serde_json::from_slice::<Version>(&fs::read(&path)?)?);
+            }
+        }
+        out.sort_by_key(|v| std::cmp::Reverse(v.id));
+        Ok(out)
+    }
+
+    pub fn latest(&self) -> Result<Option<Version>> {
+        Ok(self.versions()?.into_iter().next())
+    }
+
+    fn write_version(&self, v: &Version) -> Result<()> {
+        let path = self.dir.join("versions").join(format!("{:06}.json", v.id));
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    /// État de chaque document du dossier par rapport à `base` (la dernière sauvegarde).
+    ///
+    /// Un document dont la taille et la date n'ont pas bougé est inchangé sans être relu.
+    /// Sinon on compare son empreinte : un Ctrl+S sans modification reste « inchangé ».
+    pub fn status(
+        &self,
+        base: Option<&Version>,
+        files: &[(String, u64, i128)],
+    ) -> BTreeMap<String, Status> {
+        let mut out = BTreeMap::new();
+        let mut seen = HashSet::new();
+        for (rel, size, mtime) in files {
+            seen.insert(rel.as_str());
+            let st = match base.and_then(|b| b.files.get(rel)) {
+                None => Status::Added,
+                Some(e) if e.size == *size && e.mtime == *mtime => Status::Unchanged,
+                Some(e) if e.size != *size => Status::Modified,
+                Some(e) => match hash_file(&self.root.join(rel)) {
+                    Ok(h) if h == e.hash => Status::Unchanged,
+                    _ => Status::Modified,
+                },
+            };
+            out.insert(rel.clone(), st);
+        }
+        if let Some(b) = base {
+            for rel in b.files.keys() {
+                if !seen.contains(rel.as_str()) {
+                    out.insert(rel.clone(), Status::Deleted);
+                }
+            }
+        }
+        out
+    }
+
+    /// Sauvegarde l'état actuel des documents. `progress(fait, total)` est appelé au fil de l'eau.
+    pub fn save(
+        &self,
+        name: &str,
+        comment: &str,
+        files: &[String],
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Version> {
+        let base = self.latest()?;
+        let mut entries = BTreeMap::new();
+        for (i, rel) in files.iter().enumerate() {
+            progress(i, files.len());
+            let path = self.root.join(rel);
+            let meta = match fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue, // supprimé entre-temps
+            };
+            let mtime = mtime_of(&meta);
+            if let Some(prev) = base.as_ref().and_then(|b| b.files.get(rel))
+                && prev.size == meta.len()
+                && prev.mtime == mtime
+            {
+                entries.insert(rel.clone(), prev.clone());
+                continue;
+            }
+            entries.insert(rel.clone(), self.ingest(&path, meta.len(), mtime)?);
+        }
+        progress(files.len(), files.len());
+        let v = Version {
+            id: base.as_ref().map_or(1, |b| b.id + 1),
+            name: name.trim().to_string(),
+            comment: comment.trim().to_string(),
+            tag: None,
+            created: now_secs(),
+            files: entries,
+        };
+        self.write_version(&v)?;
+        Ok(v)
+    }
+
+    /// Donne un nom de version (« Version 2.0 ») à une sauvegarde.
+    pub fn set_tag(&self, id: u32, tag: &str) -> Result<Version> {
+        let mut v = self
+            .versions()?
+            .into_iter()
+            .find(|v| v.id == id)
+            .ok_or_else(|| Error::NotFound(format!("sauvegarde {id}")))?;
+        v.tag = Some(tag.trim().to_string()).filter(|t| !t.is_empty());
+        self.write_version(&v)?;
+        Ok(v)
+    }
+
+    fn ingest(&self, path: &Path, size: u64, mtime: i128) -> Result<FileEntry> {
+        let bytes = fs::read(path)?;
+        let hash = hex(&Sha256::digest(&bytes));
+        let mut parts = Vec::new();
+        match zip::ZipArchive::new(std::io::Cursor::new(&bytes)) {
+            Ok(mut zip) => {
+                for i in 0..zip.len() {
+                    let mut f = zip.by_index(i)?;
+                    if f.is_dir() {
+                        continue;
+                    }
+                    let name = f.name()?.to_string();
+                    let deflated = f.compression() != zip::CompressionMethod::Stored;
+                    let mut data = Vec::with_capacity(f.size() as usize);
+                    f.read_to_end(&mut data)?;
+                    let hash = self.put(&data, compressible(&name))?;
+                    parts.push(Part {
+                        name,
+                        hash,
+                        deflated,
+                    });
+                }
+            }
+            // Pas un zip (ancien .doc) : on garde le fichier entier.
+            Err(_) => parts.push(Part {
+                name: String::new(),
+                hash: self.put(&bytes, true)?,
+                deflated: false,
+            }),
+        }
+        Ok(FileEntry {
+            size,
+            mtime,
+            hash,
+            parts,
+        })
+    }
+
+    fn object_path(&self, hash: &str) -> PathBuf {
+        self.dir.join("objects").join(&hash[..2]).join(&hash[2..])
+    }
+
+    /// Range des données et renvoie leur empreinte. Rien n'est écrit si elles y sont déjà.
+    fn put(&self, data: &[u8], compress: bool) -> Result<String> {
+        let hash = hex(&Sha256::digest(data));
+        let path = self.object_path(&hash);
+        if path.exists() {
+            return Ok(hash);
+        }
+        fs::create_dir_all(path.parent().expect("objets/xx"))?;
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        {
+            let mut f = fs::File::create(&tmp)?;
+            if compress {
+                f.write_all(b"D")?;
+                let mut enc = flate2::write::DeflateEncoder::new(f, flate2::Compression::fast());
+                enc.write_all(data)?;
+                enc.finish()?;
+            } else {
+                f.write_all(b"R")?;
+                f.write_all(data)?;
+            }
+        }
+        fs::rename(tmp, path)?;
+        Ok(hash)
+    }
+
+    /// Relit des données rangées.
+    pub fn get(&self, hash: &str) -> Result<Vec<u8>> {
+        let raw = fs::read(self.object_path(hash))
+            .map_err(|_| Error::NotFound(format!("objet {hash}")))?;
+        match raw.split_first() {
+            Some((b'D', rest)) => {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(rest).read_to_end(&mut out)?;
+                Ok(out)
+            }
+            Some((b'R', rest)) => Ok(rest.to_vec()),
+            _ => Err(Error::NotFound(format!("objet {hash} abîmé"))),
+        }
+    }
+
+    /// Une partie d'un document dans une sauvegarde (par exemple `word/document.xml`).
+    pub fn part(&self, entry: &FileEntry, name: &str) -> Result<Vec<u8>> {
+        let p = entry
+            .parts
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        self.get(&p.hash)
+    }
+
+    /// Reconstruit le document tel qu'il était dans une sauvegarde.
+    pub fn rebuild(&self, entry: &FileEntry) -> Result<Vec<u8>> {
+        if let [p] = entry.parts.as_slice()
+            && p.name.is_empty()
+        {
+            return self.get(&p.hash);
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut out);
+            for p in &entry.parts {
+                let method = if p.deflated {
+                    zip::CompressionMethod::Deflated
+                } else {
+                    zip::CompressionMethod::Stored
+                };
+                let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+                zip.start_file(p.name.as_str(), opts)?;
+                zip.write_all(&self.get(&p.hash)?)?;
+            }
+            zip.finish()?;
+        }
+        Ok(out.into_inner())
+    }
+
+    /// Remet un document comme dans une sauvegarde. L'état actuel doit avoir été sauvegardé avant.
+    pub fn restore(&self, entry: &FileEntry, rel: &str) -> Result<()> {
+        let bytes = self.rebuild(entry)?;
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("gitword-tmp");
+        fs::write(&tmp, bytes)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    /// Les empreintes des images d'un document (pour compter les images ajoutées ou retirées).
+    pub fn media_hashes(entry: &FileEntry) -> HashSet<String> {
+        entry
+            .parts
+            .iter()
+            .filter(|p| p.name.starts_with("word/media/"))
+            .map(|p| p.hash.clone())
+            .collect()
+    }
+}
+
+/// Une partie du document en cours (dans le dossier, pas dans l'historique).
+pub fn read_current_part(path: &Path, name: &str) -> Result<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+    let mut f = zip.by_name(name)?;
+    let mut out = Vec::new();
+    f.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Les empreintes des images du document en cours.
+pub fn current_media_hashes(path: &Path) -> Result<HashSet<String>> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+    let mut out = HashSet::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i)?;
+        if f.name().is_ok_and(|n| n.starts_with("word/media/")) {
+            let mut data = Vec::new();
+            f.read_to_end(&mut data)?;
+            out.insert(hex(&Sha256::digest(&data)));
+        }
+    }
+    Ok(out)
+}
+
+pub fn hash_file(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
+}
+
+pub fn mtime_of(meta: &fs::Metadata) -> i128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i128)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Les images et polices sont déjà compressées : les recompresser ne ferait que ralentir.
+fn compressible(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ![
+        ".png", ".jpg", ".jpeg", ".gif", ".wdp", ".odttf", ".ttf", ".zip",
+    ]
+    .iter()
+    .any(|e| lower.ends_with(e))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(windows)]
+fn hide(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("attrib")
+        .arg("+h")
+        .arg(dir)
+        .creation_flags(0x0800_0000)
+        .status();
+}
+
+#[cfg(not(windows))]
+fn hide(_dir: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn docx(text: &str, image: &[u8]) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut out);
+            let d = zip::write::SimpleFileOptions::default();
+            z.start_file("word/document.xml", d).unwrap();
+            z.write_all(format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>").as_bytes())
+                .unwrap();
+            z.start_file(
+                "word/media/image1.png",
+                d.compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            z.write_all(image).unwrap();
+            z.finish().unwrap();
+        }
+        out.into_inner()
+    }
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gitword-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn listing(root: &Path) -> Vec<(String, u64, i128)> {
+        let mut v = Vec::new();
+        for e in fs::read_dir(root).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.ends_with(".docx") {
+                let m = e.metadata().unwrap();
+                v.push((n, m.len(), mtime_of(&m)));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn sauvegarde_detecte_et_restaure() {
+        let root = tmpdir("cycle");
+        let big = vec![7u8; 200_000];
+        fs::write(root.join("A.docx"), docx("Bonjour", &big)).unwrap();
+        let store = Store::init(&root).unwrap();
+        let names = vec!["A.docx".to_string()];
+        let v1 = store.save("Première", "", &names, &mut |_, _| {}).unwrap();
+        assert_eq!(v1.id, 1);
+
+        let st = store.status(Some(&v1), &listing(&root));
+        assert_eq!(st["A.docx"], Status::Unchanged);
+
+        // On change le texte, pas l'image.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("A.docx"), docx("Bonjour le monde", &big)).unwrap();
+        fs::write(root.join("B.docx"), docx("Nouveau", b"x")).unwrap();
+        let st = store.status(Some(&v1), &listing(&root));
+        assert_eq!(st["A.docx"], Status::Modified);
+        assert_eq!(st["B.docx"], Status::Added);
+
+        let objects_before = count_objects(&root);
+        let v2 = store
+            .save(
+                "Deuxième",
+                "texte",
+                &["A.docx".into(), "B.docx".into()],
+                &mut |_, _| {},
+            )
+            .unwrap();
+        // L'image de 200 Ko n'est pas stockée une deuxième fois.
+        assert!(count_objects(&root) <= objects_before + 3);
+        store.set_tag(v2.id, "Version 2.0").unwrap();
+        assert_eq!(
+            store.latest().unwrap().unwrap().tag.as_deref(),
+            Some("Version 2.0")
+        );
+
+        // Retour à la version 1.
+        store.restore(&v1.files["A.docx"], "A.docx").unwrap();
+        let back = read_current_part(&root.join("A.docx"), "word/document.xml").unwrap();
+        assert!(String::from_utf8(back).unwrap().contains(">Bonjour<"));
+        assert!(hash_file(&root.join("A.docx")).is_ok());
+
+        fs::remove_file(root.join("B.docx")).unwrap();
+        let st = store.status(store.latest().unwrap().as_ref(), &listing(&root));
+        assert_eq!(st["B.docx"], Status::Deleted);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn count_objects(root: &Path) -> usize {
+        fs::read_dir(root.join(STORE_DIR).join("objects"))
+            .unwrap()
+            .flatten()
+            .map(|d| fs::read_dir(d.path()).unwrap().count())
+            .sum()
+    }
+
+    #[test]
+    fn ctrl_s_sans_changement_reste_inchange() {
+        let root = tmpdir("ctrls");
+        fs::write(root.join("A.docx"), docx("X", b"img")).unwrap();
+        let store = Store::init(&root).unwrap();
+        let v1 = store
+            .save("1", "", &["A.docx".into()], &mut |_, _| {})
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let same = fs::read(root.join("A.docx")).unwrap();
+        fs::write(root.join("A.docx"), same).unwrap();
+        assert_eq!(
+            store.status(Some(&v1), &listing(&root))["A.docx"],
+            Status::Unchanged
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

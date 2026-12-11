@@ -6,3 +6,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+quick-xml = { workspace = true }
+similar = { workspace = true }

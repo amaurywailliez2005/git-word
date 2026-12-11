@@ -1,0 +1,802 @@
+//! La fenêtre principale : documents et historique à gauche, comparaison à droite.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Vec2};
+use gitword_store::{Status, Version};
+
+use crate::jobs::{self, DiffResult, FolderState, Job, Msg, Side};
+use crate::logo::logo;
+use crate::system::{open_with_default_app, reveal_in_folder};
+use crate::theme::{ORANGE, ORANGE_DARK, status_badge};
+
+/// Intervalle entre deux vérifications silencieuses du dossier.
+const REFRESH_EVERY: Duration = Duration::from_secs(3);
+
+struct TagDialog {
+    text: String,
+}
+
+struct RestoreDialog {
+    rel: String,
+    id: u32,
+    label: String,
+}
+
+#[derive(Default)]
+pub struct App {
+    pending: Option<PathBuf>,
+    folder: Option<PathBuf>,
+    state: Option<FolderState>,
+    error: Option<String>,
+    job: Option<Job>,
+    last_check: Option<Instant>,
+
+    selected: Option<String>,
+    left: Option<Side>,
+    right: Option<Side>,
+    diff_job: Option<Job>,
+    diff: Option<DiffResult>,
+    diff_error: Option<String>,
+    /// Taille et date du document au moment de la dernière comparaison.
+    diff_stamp: Option<(u64, i128)>,
+
+    save_name: String,
+    save_comment: String,
+    tag_dialog: Option<TagDialog>,
+    restore_dialog: Option<RestoreDialog>,
+    notice: Option<(String, bool)>,
+}
+
+impl App {
+    pub fn new(pending: Option<PathBuf>) -> Self {
+        App {
+            pending,
+            ..Default::default()
+        }
+    }
+
+    fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.folder = Some(path.clone());
+        self.state = None;
+        self.selected = None;
+        self.diff = None;
+        self.notice = None;
+        self.job = Some(jobs::analyse(ctx, path, false));
+    }
+
+    fn busy(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| !j.silent)
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &mut self.job {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    Msg::Progress(p) => job.progress = p,
+                    Msg::Folder(r) => {
+                        self.job = None;
+                        self.last_check = Some(Instant::now());
+                        match r {
+                            Ok(state) => {
+                                self.state = Some(state);
+                                self.error = None;
+                                self.refresh_diff_if_needed(ctx);
+                            }
+                            Err(e) => self.error = Some(e),
+                        }
+                        break;
+                    }
+                    Msg::Saved(r) | Msg::Restored(r) => {
+                        self.job = None;
+                        let ok = r.is_ok();
+                        self.notice = Some((r.unwrap_or_else(|e| format!("Échec : {e}")), ok));
+                        if ok {
+                            self.save_name.clear();
+                            self.save_comment.clear();
+                            // Les côtés comparés dépendent des sauvegardes : on les recalcule.
+                            self.left = None;
+                            self.right = None;
+                            self.diff_stamp = None;
+                        }
+                        if let Some(f) = self.folder.clone() {
+                            self.job = Some(jobs::analyse(ctx, f, true));
+                        }
+                        break;
+                    }
+                    Msg::Diff(_) => {}
+                }
+            }
+        }
+        if let Some(job) = &mut self.diff_job {
+            while let Ok(msg) = job.rx.try_recv() {
+                match msg {
+                    Msg::Progress(p) => job.progress = p,
+                    Msg::Diff(r) => {
+                        self.diff_job = None;
+                        match r {
+                            Ok(d) => {
+                                self.diff = Some(d);
+                                self.diff_error = None;
+                            }
+                            Err(e) => {
+                                self.diff = None;
+                                self.diff_error = Some(e);
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn versions(&self) -> &[Version] {
+        self.state.as_ref().map_or(&[], |s| s.versions.as_slice())
+    }
+
+    fn status_of(&self, rel: &str) -> Status {
+        self.state
+            .as_ref()
+            .and_then(|s| s.status.get(rel).copied())
+            .unwrap_or(Status::Unchanged)
+    }
+
+    /// Ce qu'on compare par défaut : la dernière sauvegarde avec le document actuel s'il a changé,
+    /// sinon le dernier changement enregistré.
+    fn default_sides(&self, rel: &str) -> (Side, Side) {
+        let versions = self.versions();
+        let Some(latest) = versions.first() else {
+            return (Side::Now, Side::Now);
+        };
+        match self.status_of(rel) {
+            Status::Unchanged => {
+                let current = latest.files.get(rel).map(|e| e.hash.clone());
+                let older = versions
+                    .iter()
+                    .skip(1)
+                    .find(|v| v.files.get(rel).map(|e| e.hash.clone()) != current);
+                match older {
+                    Some(o) => (Side::Saved(o.id), Side::Saved(latest.id)),
+                    None => (Side::Saved(latest.id), Side::Now),
+                }
+            }
+            _ => (Side::Saved(latest.id), Side::Now),
+        }
+    }
+
+    fn select(&mut self, ctx: &egui::Context, rel: String) {
+        let (l, r) = self.default_sides(&rel);
+        self.selected = Some(rel);
+        self.left = Some(l);
+        self.right = Some(r);
+        self.start_diff(ctx);
+    }
+
+    fn start_diff(&mut self, ctx: &egui::Context) {
+        let (Some(folder), Some(rel), Some(l), Some(r)) =
+            (&self.folder, &self.selected, self.left, self.right)
+        else {
+            return;
+        };
+        self.diff_stamp = stamp(&folder.join(rel));
+        self.diff_job = Some(jobs::diff(
+            ctx,
+            folder.clone(),
+            rel.clone(),
+            l,
+            r,
+            self.versions().to_vec(),
+        ));
+    }
+
+    /// Après une analyse : met la comparaison à jour si le document a bougé ou si les côtés ont changé.
+    fn refresh_diff_if_needed(&mut self, ctx: &egui::Context) {
+        let (Some(folder), Some(rel)) = (&self.folder, self.selected.clone()) else {
+            return;
+        };
+        if self.left.is_none() || self.right.is_none() {
+            let (l, r) = self.default_sides(&rel);
+            self.left = Some(l);
+            self.right = Some(r);
+            self.start_diff(ctx);
+            return;
+        }
+        let uses_now = self.left == Some(Side::Now) || self.right == Some(Side::Now);
+        if uses_now && stamp(&folder.join(&rel)) != self.diff_stamp {
+            self.start_diff(ctx);
+        }
+    }
+
+    fn version_label(&self, side: Side) -> String {
+        match side {
+            Side::Now => "Maintenant (dans le dossier)".to_string(),
+            Side::Saved(id) => self
+                .versions()
+                .iter()
+                .find(|v| v.id == id)
+                .map(version_label)
+                .unwrap_or_else(|| format!("Sauvegarde {id}")),
+        }
+    }
+}
+
+fn stamp(path: &std::path::Path) -> Option<(u64, i128)> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), gitword_store::mtime_of(&m)))
+}
+
+fn version_label(v: &Version) -> String {
+    let mut s = String::new();
+    if let Some(t) = &v.tag {
+        s.push_str(t);
+        s.push_str(" · ");
+    }
+    s.push_str(&v.name);
+    let d = date(v.created);
+    // « Sauvegarde du 11/12/2026 12:14 » contient déjà sa date.
+    if !v.name.contains(&d) {
+        s.push_str(" — ");
+        s.push_str(&d);
+    }
+    s
+}
+
+fn date(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%d/%m/%Y %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .corner_radius(8.0)
+        .inner_margin(Vec2::new(6.0, 1.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(color));
+        });
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if let Some(path) = self.pending.take() {
+            self.open_folder(&ctx, path);
+        }
+        self.poll(&ctx);
+
+        // Vérification silencieuse régulière : on voit les changements faits dans Word.
+        if self.job.is_none()
+            && let (Some(folder), Some(t)) = (&self.folder, self.last_check)
+        {
+            if t.elapsed() >= REFRESH_EVERY {
+                self.job = Some(jobs::analyse(&ctx, folder.clone(), true));
+            } else {
+                ctx.request_repaint_after(REFRESH_EVERY - t.elapsed());
+            }
+        }
+
+        self.top_bar(ui, &ctx);
+        if self.folder.is_some() && self.state.is_some() {
+            self.left_panel(ui, &ctx);
+        }
+        egui::CentralPanel::default().show(ui, |ui| self.central(ui, &ctx));
+        self.dialogs(&ctx);
+    }
+}
+
+impl App {
+    fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Panel::top("barre").exact_size(56.0).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                logo(ui, 34.0);
+                ui.label(RichText::new("Git").strong().size(18.0));
+                ui.label(RichText::new("Word").strong().size(18.0).color(ORANGE));
+                ui.add_space(16.0);
+                if ui.button("Ouvrir un dossier…").clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.open_folder(ctx, path);
+                }
+                if let Some(folder) = &self.folder {
+                    ui.label(RichText::new(folder.display().to_string()).weak());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
+                    if tracked
+                        && ui
+                            .add_enabled(
+                                !self.busy(),
+                                egui::Button::new("Créer une version (ex. 2.0)…"),
+                            )
+                            .clicked()
+                    {
+                        self.tag_dialog = Some(TagDialog {
+                            text: next_tag(self.versions()),
+                        });
+                    }
+                    if let Some((text, ok)) = &self.notice {
+                        ui.label(RichText::new(text).color(if *ok {
+                            Color32::from_rgb(0x16, 0xa3, 0x4a)
+                        } else {
+                            Color32::from_rgb(0xdc, 0x26, 0x26)
+                        }));
+                    }
+                });
+            });
+        });
+    }
+
+    fn left_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Panel::left("gauche").default_size(340.0).min_size(280.0).show(ui, |ui| {
+            ui.add_space(8.0);
+            let Some(state) = &self.state else { return };
+            let tracked = state.tracked;
+            let changes = state.changes();
+            if !tracked {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(RichText::new("Ce dossier n'est pas encore suivi").strong());
+                    ui.label(
+                        "« Commencer le suivi » enregistre une première version de tous les documents, \
+                         dans un dossier caché .gitword. Ensuite, chaque modification faite dans Word \
+                         apparaîtra ici.",
+                    );
+                    ui.add_space(4.0);
+                    if ui.add_enabled(!self.busy(), egui::Button::new("Commencer le suivi")).clicked()
+                        && let Some(f) = self.folder.clone()
+                    {
+                        self.job = Some(jobs::save(ctx, f, "Première version".into(), String::new(), None));
+                    }
+                });
+            } else {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Nom de cette sauvegarde").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.save_name)
+                            .hint_text("ex. Nouveaux tarifs 2027")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(RichText::new("Commentaire (facultatif)").strong());
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.save_comment)
+                            .hint_text("Pourquoi ces changements ?")
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(if changes == 0 {
+                        RichText::new("Tout est sauvegardé.").weak()
+                    } else {
+                        RichText::new(format!("{changes} document(s) modifié(s) depuis la dernière sauvegarde"))
+                            .color(ORANGE_DARK)
+                    });
+                    let enabled = changes > 0 && !self.busy();
+                    let button = egui::Button::new(RichText::new("Sauvegarder cette version").strong().color(Color32::WHITE))
+                        .fill(ORANGE)
+                        .min_size(Vec2::new(ui.available_width(), 32.0));
+                    if ui.add_enabled(enabled, button).clicked()
+                        && let Some(f) = self.folder.clone()
+                    {
+                        let name = if self.save_name.trim().is_empty() {
+                            format!("Sauvegarde du {}", chrono::Local::now().format("%d/%m/%Y %H:%M"))
+                        } else {
+                            self.save_name.clone()
+                        };
+                        self.job = Some(jobs::save(ctx, f, name, self.save_comment.clone(), None));
+                    }
+                });
+            }
+            ui.add_space(10.0);
+            self.documents_list(ui, ctx);
+            if tracked {
+                ui.add_space(10.0);
+                self.history_list(ui);
+            }
+        });
+    }
+
+    fn documents_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(state) = &self.state else { return };
+        ui.label(
+            RichText::new(format!("DOCUMENTS ({})", state.scan.files.len()))
+                .small()
+                .strong()
+                .weak(),
+        );
+        // Documents présents, puis documents supprimés depuis la dernière sauvegarde.
+        let mut rows: Vec<(String, Status, bool)> = state
+            .scan
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.relative.clone(),
+                    state
+                        .status
+                        .get(&f.relative)
+                        .copied()
+                        .unwrap_or(Status::Unchanged),
+                    f.open_in_word,
+                )
+            })
+            .collect();
+        rows.extend(
+            state
+                .status
+                .iter()
+                .filter(|(_, s)| **s == Status::Deleted)
+                .map(|(r, s)| (r.clone(), *s, false)),
+        );
+        // Les documents modifiés, nouveaux ou supprimés d'abord : on les voit tout de suite.
+        rows.sort_by_key(|(_, s, _)| *s == Status::Unchanged);
+        let mut clicked = None;
+        let row_h = 26.0;
+        egui::ScrollArea::vertical()
+            .id_salt("docs")
+            .max_height(ui.available_height() * 0.55)
+            .auto_shrink([false, true])
+            .show_rows(ui, row_h, rows.len(), |ui, range| {
+                for (rel, st, open) in &rows[range] {
+                    ui.horizontal(|ui| {
+                        let sel = self.selected.as_deref() == Some(rel.as_str());
+                        let name = rel.rsplit('/').next().unwrap_or(rel);
+                        let r = ui.add(
+                            egui::Button::selectable(sel, name)
+                                .right_text("")
+                                .truncate()
+                                .frame_when_inactive(false)
+                                .min_size(Vec2::new(ui.available_width() - 90.0, row_h - 4.0)),
+                        );
+                        if r.clicked() {
+                            clicked = Some(rel.clone());
+                        }
+                        r.on_hover_text(rel.as_str());
+                        if let Some((t, c)) = status_badge(*st) {
+                            badge(ui, t, c);
+                        }
+                        if *open {
+                            ui.label(RichText::new("✎").color(ORANGE_DARK))
+                                .on_hover_text("Ouvert dans Word");
+                        }
+                    });
+                }
+            });
+        if let Some(rel) = clicked {
+            self.select(ctx, rel);
+        }
+    }
+
+    fn history_list(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("HISTORIQUE DES VERSIONS")
+                .small()
+                .strong()
+                .weak(),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("historique")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for v in self.versions() {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(t) = &v.tag {
+                            badge(ui, t, Color32::from_rgb(0x7c, 0x3a, 0xed));
+                        }
+                        ui.label(RichText::new(&v.name).strong());
+                    });
+                    if !v.comment.is_empty() {
+                        ui.label(RichText::new(&v.comment).italics());
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} document(s)",
+                            date(v.created),
+                            v.files.len()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    fn central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(job) = &self.job
+            && (!job.silent || self.state.is_none())
+        {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&job.progress);
+            });
+            if self.state.is_none() {
+                return;
+            }
+            ui.add_space(8.0);
+        }
+        if let Some(err) = &self.error {
+            ui.colored_label(Color32::from_rgb(0xdc, 0x26, 0x26), err);
+            return;
+        }
+        let Some(folder) = self.folder.clone() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Ouvre un dossier de documents Word pour commencer.").size(16.0),
+                );
+            });
+            return;
+        };
+        let Some(state) = &self.state else { return };
+        let Some(rel) = self.selected.clone() else {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                if !state.tracked {
+                    ui.label(RichText::new("Clique sur « Commencer le suivi » à gauche.").size(16.0));
+                } else if state.changes() > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} document(s) modifié(s) depuis la dernière sauvegarde.",
+                            state.changes()
+                        ))
+                        .size(16.0),
+                    );
+                    ui.label("Clique sur un document à gauche pour voir ce qui a changé.");
+                } else {
+                    ui.label(RichText::new("Tout est sauvegardé.").size(16.0));
+                    ui.label("Modifie un document dans Word et enregistre : il apparaîtra ici en « Modifié ».");
+                }
+            });
+            return;
+        };
+
+        let status = self.status_of(&rel);
+        let open_in_word = state
+            .scan
+            .files
+            .iter()
+            .any(|f| f.relative == rel && f.open_in_word);
+        let path = folder.join(&rel);
+
+        // En-tête : nom, état, actions.
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(rel.as_str());
+            if let Some((t, c)) = status_badge(status) {
+                badge(ui, t, c);
+            }
+            if open_in_word {
+                badge(ui, "Ouvert dans Word", ORANGE_DARK);
+            }
+            if status != Status::Deleted {
+                if ui.button("Ouvrir dans Word").clicked() {
+                    let r = open_with_default_app(&path);
+                    self.notice = Some(match r {
+                        Ok(()) => ("Ouverture dans Word…".into(), true),
+                        Err(e) => (format!("Impossible d'ouvrir : {e}"), false),
+                    });
+                }
+                if ui.button("Afficher dans le dossier").clicked() {
+                    let _ = reveal_in_folder(&path);
+                }
+            }
+        });
+
+        if !state.tracked {
+            ui.label("Commence le suivi pour pouvoir comparer les versions de ce document.");
+            return;
+        }
+
+        // Choix des deux versions comparées.
+        let versions: Vec<Version> = self
+            .versions()
+            .iter()
+            .filter(|v| v.files.contains_key(&rel))
+            .cloned()
+            .collect();
+        let mut options = vec![Side::Now];
+        options.extend(versions.iter().map(|v| Side::Saved(v.id)));
+        let (mut l, mut r) = (
+            self.left.unwrap_or(Side::Now),
+            self.right.unwrap_or(Side::Now),
+        );
+        let before = (l, r);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Comparer");
+            egui::ComboBox::from_id_salt("gauche")
+                .width(280.0)
+                .selected_text(self.version_label(l))
+                .show_ui(ui, |ui| {
+                    for o in &options {
+                        ui.selectable_value(&mut l, *o, self.version_label(*o));
+                    }
+                });
+            ui.label("avec");
+            egui::ComboBox::from_id_salt("droite")
+                .width(280.0)
+                .selected_text(self.version_label(r))
+                .show_ui(ui, |ui| {
+                    for o in &options {
+                        ui.selectable_value(&mut r, *o, self.version_label(*o));
+                    }
+                });
+            if let Side::Saved(id) = l {
+                let label = self.version_label(l);
+                let can = !open_in_word && !self.busy();
+                let resp =
+                    ui.add_enabled(can, egui::Button::new("Revenir à la version de gauche…"));
+                let resp = if open_in_word {
+                    resp.on_disabled_hover_text("Ferme d'abord ce document dans Word.")
+                } else {
+                    resp
+                };
+                if resp.clicked() {
+                    self.restore_dialog = Some(RestoreDialog {
+                        rel: rel.clone(),
+                        id,
+                        label,
+                    });
+                }
+            }
+        });
+        // Seul un vrai choix dans les menus change la comparaison.
+        if (l, r) != before {
+            self.left = Some(l);
+            self.right = Some(r);
+            self.start_diff(ctx);
+        }
+
+        ui.separator();
+        if self.diff_job.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Comparaison…");
+            });
+        }
+        if let Some(e) = &self.diff_error {
+            ui.label(e);
+            return;
+        }
+        let Some(diff) = &self.diff else { return };
+        if diff.rel != rel || diff.left != l || diff.right != r {
+            return;
+        }
+        if l == r {
+            ui.label("Choisis deux versions différentes à comparer.");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(diff.summary.sentence()).strong());
+        });
+        ui.columns(2, |cols| {
+            cols[0].label(
+                RichText::new(format!("AVANT · {}", self.version_label(l)))
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(0xdc, 0x26, 0x26)),
+            );
+            cols[1].label(
+                RichText::new(format!("APRÈS · {}", self.version_label(r)))
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(0x16, 0xa3, 0x4a)),
+            );
+        });
+        ui.add_space(4.0);
+        if diff.summary.is_empty() {
+            ui.label(RichText::new("Le texte et les images sont identiques entre ces deux versions (la mise en forme a peut-être changé).").weak());
+        }
+        crate::diffview::show(ui, &diff.rows);
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(d) = &mut self.tag_dialog {
+            let changes = self.state.as_ref().map_or(0, |s| s.changes());
+            let mut close = false;
+            let mut create = false;
+            egui::Window::new("Créer une version")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "Donne un nom à l'état actuel du dossier pour le retrouver facilement.",
+                    );
+                    if changes > 0 {
+                        ui.label(
+                            RichText::new(
+                                "Les changements pas encore sauvegardés le seront d'abord.",
+                            )
+                            .color(ORANGE_DARK),
+                        );
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut d.text).desired_width(260.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !d.text.trim().is_empty(),
+                                egui::Button::new("Créer la version"),
+                            )
+                            .clicked()
+                        {
+                            create = true;
+                        }
+                    });
+                });
+            if create && let Some(f) = self.folder.clone() {
+                let tag = d.text.clone();
+                let latest = self.versions().first().map(|v| v.id);
+                self.job = Some(match latest {
+                    Some(id) if changes == 0 => jobs::tag(ctx, f, id, tag),
+                    _ => jobs::save(ctx, f, tag.clone(), self.save_comment.clone(), Some(tag)),
+                });
+                close = true;
+            }
+            if close {
+                self.tag_dialog = None;
+            }
+        }
+
+        if let Some(d) = &self.restore_dialog {
+            let modified = self.status_of(&d.rel) != Status::Unchanged;
+            let mut close = false;
+            let mut go = false;
+            egui::Window::new("Revenir à cette version ?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!("{} sera remis exactement comme dans « {} ».", d.rel, d.label));
+                    ui.label(if modified {
+                        "Rien n'est perdu : l'état actuel est d'abord sauvegardé automatiquement."
+                    } else {
+                        "Rien n'est perdu : l'état actuel est déjà sauvegardé, tu pourras y revenir."
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        if ui.button(RichText::new("Revenir à cette version").strong()).clicked() {
+                            go = true;
+                        }
+                    });
+                });
+            if go && let Some(f) = self.folder.clone() {
+                self.job = Some(jobs::restore(
+                    ctx,
+                    f,
+                    d.rel.clone(),
+                    d.id,
+                    d.label.clone(),
+                    modified,
+                ));
+                close = true;
+            }
+            if close {
+                self.restore_dialog = None;
+            }
+        }
+    }
+}
+
+/// Propose le numéro suivant : après « Version 1.0 », « Version 2.0 ».
+fn next_tag(versions: &[Version]) -> String {
+    let last = versions.iter().find_map(|v| v.tag.clone());
+    let major = last
+        .as_deref()
+        .and_then(|t| {
+            t.split(|c: char| !c.is_ascii_digit())
+                .find(|s| !s.is_empty())
+        })
+        .and_then(|n| n.parse::<u32>().ok());
+    format!("Version {}.0", major.map_or(1, |m| m + 1))
+}
