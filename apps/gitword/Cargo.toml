@@ -16,6 +16,7 @@ eframe = { workspace = true }
 rfd = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
+notify = "9"
 
 # Icône de l'exécutable Windows.
 [target.'cfg(windows)'.build-dependencies]

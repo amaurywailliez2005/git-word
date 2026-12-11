@@ -59,6 +59,48 @@ pub fn is_open_in_word(doc: &Path) -> bool {
     })
 }
 
+/// Fichier repère : l'historique ne suit que les documents posés directement dans le
+/// dossier, sans ses sous-dossiers. C'est le cas quand on ouvre un seul document.
+pub const FLAT_MARKER: &str = "sans-sous-dossiers";
+
+/// Vrai si le dossier ne suit pas ses sous-dossiers.
+pub fn is_flat(root: &Path) -> bool {
+    root.join(STORE_DIR).join(FLAT_MARKER).is_file()
+}
+
+/// Limite le suivi du dossier à ses propres documents, sans les sous-dossiers.
+pub fn make_flat(root: &Path) -> std::io::Result<()> {
+    let dir = root.join(STORE_DIR);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join(FLAT_MARKER),
+        "Git Word ne suit que les documents de ce dossier, pas ceux des sous-dossiers.\n",
+    )
+}
+
+/// Supprime les fichiers verrou `~$…` d'un document. Sous Windows, Word garde ce
+/// fichier verrouillé tant que le document est ouvert : la suppression échoue
+/// alors, et on renvoie une erreur. Un verrou resté après un plantage de Word
+/// part sans problème.
+pub fn remove_word_lock(doc: &Path) -> std::io::Result<usize> {
+    let (Some(dir), Some(name)) = (doc.parent(), doc.file_name().and_then(|n| n.to_str())) else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let is_lock = e
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("~$"))
+            .is_some_and(|tail| is_lock_of(tail, name));
+        if is_lock {
+            std::fs::remove_file(e.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Clé de tri « naturel » : `Doc_2` avant `Doc_10`, sans tenir compte de la casse.
 pub fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
     let mut key = Vec::new();
@@ -91,6 +133,7 @@ pub fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
 pub fn scan_word_files(root: &Path, progress: &mut dyn FnMut(usize)) -> std::io::Result<Scan> {
     // Le dossier lui-même doit être lisible ; le reste est best-effort.
     std::fs::read_dir(root)?;
+    let flat = is_flat(root);
     let mut scan = Scan::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -113,7 +156,7 @@ pub fn scan_word_files(root: &Path, progress: &mut dyn FnMut(usize)) -> std::io:
                 continue;
             };
             if ty.is_dir() {
-                if !name.starts_with('.') {
+                if !flat && !name.starts_with('.') {
                     stack.push(entry.path());
                 }
             } else if ty.is_file() {
@@ -195,6 +238,16 @@ mod tests {
         // `~$A.docx` existe : A.docx est vu comme ouvert dans Word.
         assert!(scan.files[0].open_in_word);
         assert!(!scan.files[1].open_in_word);
+
+        // Un seul document suivi : les sous-dossiers sont ignorés.
+        make_flat(&dir).unwrap();
+        let scan = scan_word_files(&dir, &mut |_| {}).unwrap();
+        let names: Vec<_> = scan.files.iter().map(|f| f.relative.clone()).collect();
+        assert_eq!(names, ["A.docx"]);
+
+        // Le verrou laissé par Word se retire.
+        assert_eq!(remove_word_lock(&dir.join("A.docx")).unwrap(), 1);
+        assert!(!is_open_in_word(&dir.join("A.docx")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

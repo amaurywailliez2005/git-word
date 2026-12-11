@@ -132,7 +132,7 @@ impl Home {
             .show(ui, |ui| {
                 for f in self.folders.clone() {
                     let info = self.info.get(&f).cloned();
-                    egui::Frame::group(ui.style())
+                    crate::theme::card(ui.visuals())
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());

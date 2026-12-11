@@ -1,6 +1,8 @@
 //! La fenêtre principale : documents et historique à gauche, comparaison à droite.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -12,7 +14,10 @@ use crate::system::{open_with_default_app, reveal_in_folder};
 use crate::theme::{ORANGE, ORANGE_DARK, status_badge};
 
 /// Intervalle entre deux vérifications silencieuses du dossier.
-const REFRESH_EVERY: Duration = Duration::from_secs(3);
+/// Sans surveillance des fichiers (ou en secours), revérification toutes les 60 s.
+const REFRESH_EVERY: Duration = Duration::from_secs(60);
+/// Après un changement de fichier, on attend que Word ait fini d'écrire.
+const SETTLE: Duration = Duration::from_millis(800);
 
 struct TagDialog {
     text: String,
@@ -33,12 +38,19 @@ struct RestoreDialog {
 pub struct App {
     pending: Option<PathBuf>,
     folder: Option<PathBuf>,
+    /// Surveillance du dossier : prévient quand un document est enregistré.
+    watcher: Option<notify::RecommendedWatcher>,
+    /// Moment (ms depuis le lancement) du dernier changement vu, 0 s'il n'y en a pas en attente.
+    touched: Arc<AtomicU64>,
+    started: Option<Instant>,
     state: Option<FolderState>,
     error: Option<String>,
     job: Option<Job>,
     last_check: Option<Instant>,
 
     selected: Option<String>,
+    /// Un seul document affiché (ouvert avec « Ouvrir un document… »).
+    only: Option<String>,
     left: Option<Side>,
     right: Option<Side>,
     diff_job: Option<Job>,
@@ -97,11 +109,67 @@ impl App {
         self.home.remember(&path);
         self.show_home = false;
         self.folder = Some(path.clone());
+        self.only = None;
         self.state = None;
         self.selected = None;
         self.diff = None;
         self.notice = None;
+        self.watch(ctx, &path);
         self.job = Some(jobs::analyse(ctx, path, false));
+    }
+
+    /// Ouvre un seul document : son dossier est suivi sans les sous-dossiers (sauf s'il
+    /// a déjà un historique complet), et seul ce document est affiché.
+    fn open_document(&mut self, ctx: &egui::Context, file: PathBuf) {
+        let (Some(dir), Some(name)) = (
+            file.parent().map(|p| p.to_path_buf()),
+            file.file_name().and_then(|n| n.to_str()).map(String::from),
+        ) else {
+            return;
+        };
+        if gitword_store::Store::open(&dir).is_none()
+            && let Err(e) = gitword_core::make_flat(&dir)
+        {
+            self.notice = Some((format!("Impossible de préparer le dossier : {e}"), false));
+            return;
+        }
+        self.open_folder(ctx, dir);
+        self.only = Some(name.clone());
+        self.selected = Some(name);
+    }
+
+    /// Surveille le dossier : un enregistrement dans Word relance l'analyse, sans relire
+    /// tout le dossier à intervalle régulier.
+    fn watch(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        use notify::Watcher;
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let touched = self.touched.clone();
+        let c = ctx.clone();
+        let w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+            let Ok(ev) = ev else { return };
+            let relevant = ev.paths.iter().any(|p| {
+                !p.components()
+                    .any(|c| c.as_os_str() == gitword_core::STORE_DIR)
+                    && p.extension().is_some_and(|e| {
+                        let e = e.to_string_lossy().to_ascii_lowercase();
+                        e == "docx" || e == "doc"
+                    })
+            });
+            if relevant {
+                let now = started.elapsed().as_millis().max(1) as u64;
+                touched.store(now, Ordering::Relaxed);
+                c.request_repaint_after(SETTLE);
+            }
+        });
+        self.watcher = w.ok().and_then(|mut w| {
+            let mode = if gitword_core::is_flat(path) {
+                notify::RecursiveMode::NonRecursive
+            } else {
+                notify::RecursiveMode::Recursive
+            };
+            w.watch(path, mode).ok()?;
+            Some(w)
+        });
     }
 
     fn busy(&self) -> bool {
@@ -119,6 +187,9 @@ impl App {
                         match r {
                             Ok(state) => {
                                 self.state = Some(state);
+                                if let (Some(o), None) = (&self.only, &self.selected) {
+                                    self.selected = Some(o.clone());
+                                }
                                 self.error = None;
                                 self.refresh_diff_if_needed(ctx);
                             }
@@ -396,12 +467,33 @@ fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
         .corner_radius(8.0)
         .inner_margin(Vec2::new(6.0, 1.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(color));
+            ui.label(
+                RichText::new(text)
+                    .size(11.0)
+                    .family(crate::theme::strong_family())
+                    .color(color),
+            );
         });
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let started = Instant::now();
+        let t0 = Instant::now();
+        self.poll(ui.ctx());
+        let polled = t0.elapsed().as_millis();
+        self.frame(ui);
+        if polled > 8 && std::env::var_os("GITWORD_DEBUG").is_some() {
+            eprintln!("messages lents : {polled} ms");
+        }
+        if std::env::var_os("GITWORD_DEBUG").is_some() && started.elapsed().as_millis() > 8 {
+            eprintln!("image lente : {} ms", started.elapsed().as_millis());
+        }
+    }
+}
+
+impl App {
+    fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             // Une seule fois au démarrage : vérifier les mises à jour.
@@ -431,9 +523,12 @@ impl eframe::App for App {
             self.close_dialog = true;
         }
         if let Some(path) = self.pending.take() {
-            self.open_folder(&ctx, path);
+            if path.is_file() {
+                self.open_document(&ctx, path);
+            } else {
+                self.open_folder(&ctx, path);
+            }
         }
-        self.poll(&ctx);
         if let Some(rx) = &self.update_rx
             && let Ok(r) = rx.try_recv()
         {
@@ -453,10 +548,22 @@ impl eframe::App for App {
         if self.job.is_none()
             && let (Some(folder), Some(t)) = (&self.folder, self.last_check)
         {
-            if t.elapsed() >= REFRESH_EVERY {
-                self.job = Some(jobs::analyse(&ctx, folder.clone(), true));
+            let touched = self.touched.load(Ordering::Relaxed);
+            let now = self.started.map_or(0, |s| s.elapsed().as_millis() as u64);
+            let settled = touched > 0 && now.saturating_sub(touched) >= SETTLE.as_millis() as u64;
+            // Sans surveillance (dossier réseau…), on revérifie plus souvent.
+            let every = if self.watcher.is_some() {
+                REFRESH_EVERY
             } else {
-                ctx.request_repaint_after(REFRESH_EVERY - t.elapsed());
+                Duration::from_secs(5)
+            };
+            if settled || t.elapsed() >= every {
+                self.touched.store(0, Ordering::Relaxed);
+                self.job = Some(jobs::analyse(&ctx, folder.clone(), true));
+            } else if touched > 0 {
+                ctx.request_repaint_after(SETTLE);
+            } else {
+                ctx.request_repaint_after(every - t.elapsed().min(every));
             }
         }
 
@@ -473,6 +580,7 @@ impl eframe::App for App {
                 Some(crate::home::Action::Renamed(old, new)) => {
                     if self.folder.as_ref() == Some(&old) {
                         self.folder = Some(new.clone());
+                        self.watch(&ctx, &new);
                         self.job = Some(jobs::analyse(&ctx, new, true));
                     }
                 }
@@ -514,107 +622,144 @@ impl eframe::App for App {
 
 impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::Panel::top("barre").exact_size(56.0).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                logo(ui, 34.0);
-                ui.label(RichText::new("Git").strong().size(18.0));
-                ui.label(RichText::new("Word").strong().size(18.0).color(ORANGE));
-                ui.add_space(16.0);
-                if self.folder.is_some()
-                    && ui
-                        .selectable_label(self.show_home, "Accueil")
-                        .on_hover_text("Tous tes dossiers")
-                        .clicked()
-                {
-                    self.show_home = !self.show_home;
-                }
-                if self.folder.is_some() && self.show_home {
-                    ui.label(RichText::new("·").weak());
-                }
-                if ui.button("Ouvrir un dossier…").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.open_folder(ctx, path);
-                }
-                if let Some(folder) = &self.folder {
-                    ui.label(RichText::new(folder.display().to_string()).weak());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let icon = if self.light { "☾" } else { "☀" };
+        let bar = egui::Frame::new()
+            .fill(ui.visuals().window_fill)
+            .inner_margin(egui::Margin::symmetric(14, 0))
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
+        egui::Panel::top("barre")
+            .exact_size(56.0)
+            .frame(bar)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    logo(ui, 34.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(crate::theme::strong("Git", 18.0));
+                    ui.label(crate::theme::strong("Word", 18.0).color(ORANGE));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space(16.0);
+                    if self.folder.is_some()
+                        && ui
+                            .selectable_label(self.show_home, "Accueil")
+                            .on_hover_text("Tous tes dossiers")
+                            .clicked()
+                    {
+                        self.show_home = !self.show_home;
+                    }
+                    if self.folder.is_some() && self.show_home {
+                        ui.label(RichText::new("·").weak());
+                    }
                     if ui
-                        .button(icon)
-                        .on_hover_text(if self.light {
-                            "Mode sombre"
-                        } else {
-                            "Mode clair"
-                        })
+                        .button("Ouvrir un document…")
+                        .on_hover_text("Suivre un seul fichier Word, sans tout le dossier.")
                         .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Word", &["docx"])
+                            .pick_file()
                     {
-                        self.light = !self.light;
-                        ctx.set_theme(if self.light {
-                            egui::Theme::Light
-                        } else {
-                            egui::Theme::Dark
-                        });
-                        if let Some(d) = crate::home::config_dir() {
-                            let _ = std::fs::create_dir_all(&d);
-                            let _ = std::fs::write(
-                                d.join("theme.txt"),
-                                if self.light { "clair" } else { "sombre" },
-                            );
+                        self.open_document(ctx, path);
+                    }
+                    if ui.button("Ouvrir un dossier…").clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.open_folder(ctx, path);
+                    }
+                    if let Some(folder) = &self.folder {
+                        ui.label(RichText::new(folder.display().to_string()).weak());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let icon = if self.light { "Sombre" } else { "Clair" };
+                        if ui
+                            .button(icon)
+                            .on_hover_text(if self.light {
+                                "Mode sombre"
+                            } else {
+                                "Mode clair"
+                            })
+                            .clicked()
+                        {
+                            self.light = !self.light;
+                            ctx.set_theme(if self.light {
+                                egui::Theme::Light
+                            } else {
+                                egui::Theme::Dark
+                            });
+                            if let Some(d) = crate::home::config_dir() {
+                                let _ = std::fs::create_dir_all(&d);
+                                let _ = std::fs::write(
+                                    d.join("theme.txt"),
+                                    if self.light { "clair" } else { "sombre" },
+                                );
+                            }
                         }
-                    }
-                    if self.updating.is_some() {
-                        ui.spinner();
-                        ui.label("Installation de la mise à jour…");
-                    } else if let Some(u) = &self.update
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("Mise à jour {} disponible", u.version))
+                        if self.updating.is_some() {
+                            ui.spinner();
+                            ui.label("Installation de la mise à jour…");
+                        } else if let Some(u) = &self.update
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "Mise à jour {} disponible",
+                                            u.version
+                                        ))
                                         .color(Color32::WHITE),
+                                    )
+                                    .fill(ORANGE),
                                 )
-                                .fill(ORANGE),
-                            )
-                            .clicked()
-                    {
-                        self.update_dialog = true;
-                    }
-                    let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
-                    if tracked
-                        && ui
-                            .add_enabled(
-                                !self.busy(),
-                                egui::Button::new("Créer une version (ex. 2.0)…"),
-                            )
-                            .clicked()
-                    {
-                        self.tag_dialog = Some(TagDialog {
-                            text: next_tag(self.versions()),
-                        });
-                    }
-                    if let Some((text, ok)) = &self.notice {
-                        ui.label(RichText::new(text).color(if *ok {
-                            Color32::from_rgb(0x16, 0xa3, 0x4a)
-                        } else {
-                            Color32::from_rgb(0xdc, 0x26, 0x26)
-                        }));
-                    }
+                                .clicked()
+                        {
+                            self.update_dialog = true;
+                        }
+                        let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
+                        if tracked
+                            && ui
+                                .add_enabled(
+                                    !self.busy(),
+                                    egui::Button::new("Créer une version (ex. 2.0)…"),
+                                )
+                                .clicked()
+                        {
+                            self.tag_dialog = Some(TagDialog {
+                                text: next_tag(self.versions()),
+                            });
+                        }
+                        if let Some((text, ok)) = &self.notice {
+                            ui.label(RichText::new(text).color(if *ok {
+                                Color32::from_rgb(0x16, 0xa3, 0x4a)
+                            } else {
+                                Color32::from_rgb(0xdc, 0x26, 0x26)
+                            }));
+                        }
+                    });
                 });
             });
-        });
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut summary_request: Option<Job> = None;
-        egui::Panel::left("gauche").default_size(340.0).min_size(280.0).show(ui, |ui| {
+        let side = egui::Frame::new()
+            .fill(ui.visuals().window_fill)
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
+        egui::Panel::left("gauche")
+            .default_size(340.0)
+            .min_size(280.0)
+            .frame(side)
+            .show(ui, |ui| {
             ui.add_space(8.0);
             let Some(state) = &self.state else { return };
             let tracked = state.tracked;
             let changes = state.changes();
             if !tracked {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new("Ce dossier n'est pas encore suivi").strong());
+                crate::theme::card(ui.visuals()).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(if self.only.is_some() {
+                            "Ce document n'est pas encore suivi"
+                        } else {
+                            "Ce dossier n'est pas encore suivi"
+                        })
+                        .strong(),
+                    );
                     ui.label(
                         "« Commencer le suivi » enregistre une première version de tous les documents, \
                          dans un dossier caché .gitword. Ensuite, chaque modification faite dans Word \
@@ -628,7 +773,7 @@ impl App {
                     }
                 });
             } else {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                crate::theme::card(ui.visuals()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new("Nom de cette sauvegarde").strong());
                     ui.add(
@@ -671,7 +816,7 @@ impl App {
                             .color(ORANGE_DARK)
                     });
                     let enabled = changes > 0 && !self.busy();
-                    let button = egui::Button::new(RichText::new("Sauvegarder cette version").strong().color(Color32::WHITE))
+                    let button = egui::Button::new(crate::theme::strong("Sauvegarder cette version", 14.0).color(Color32::WHITE))
                         .fill(ORANGE)
                         .min_size(Vec2::new(ui.available_width(), 32.0));
                     if ui.add_enabled(enabled, button).clicked()
@@ -701,10 +846,14 @@ impl App {
     fn documents_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(state) = &self.state else { return };
         ui.label(
-            RichText::new(format!("DOCUMENTS ({})", state.scan.files.len()))
-                .small()
-                .strong()
-                .weak(),
+            RichText::new(if self.only.is_some() {
+                "DOCUMENT".to_string()
+            } else {
+                format!("DOCUMENTS ({})", state.scan.files.len())
+            })
+            .small()
+            .strong()
+            .weak(),
         );
         // Documents présents, puis documents supprimés depuis la dernière sauvegarde.
         let meta = &state.meta;
@@ -731,6 +880,9 @@ impl App {
                 .filter(|(_, s)| **s == Status::Deleted)
                 .map(|(r, s)| (r.clone(), *s, false)),
         );
+        if let Some(o) = &self.only {
+            rows.retain(|(r, _, _)| r == o);
+        }
         // Les documents modifiés, nouveaux ou supprimés d'abord : on les voit tout de suite.
         rows.sort_by_key(|(_, s, _)| *s == Status::Unchanged);
         let doc_statuses: Vec<Option<DocStatus>> = rows
@@ -1027,6 +1179,48 @@ impl App {
                 });
             }
         });
+
+        if open_in_word {
+            let mut retry = false;
+            egui::Frame::new()
+                .fill(ORANGE_DARK.gamma_multiply(0.15))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Ce document est ouvert dans Word. Ferme-le pour pouvoir revenir \
+                                 à une ancienne version, le renommer ou le mettre à la corbeille.",
+                            )
+                            .strong(),
+                        );
+                        if ui
+                            .button("Word est déjà fermé ?")
+                            .on_hover_text(
+                                "Si Word a planté, il a pu laisser un petit fichier « ~$ » qui fait \
+                                 croire que le document est encore ouvert. Ce bouton le retire.",
+                            )
+                            .clicked()
+                        {
+                            retry = true;
+                        }
+                    });
+                });
+            if retry {
+                self.notice = Some(match gitword_core::remove_word_lock(&path) {
+                    Ok(_) => {
+                        self.touched.store(1, Ordering::Relaxed);
+                        ("Verrou de Word retiré, le document est libre.".into(), true)
+                    }
+                    Err(_) => (
+                        "Word a encore ce document ouvert. Ferme-le dans Word puis réessaie."
+                            .into(),
+                        false,
+                    ),
+                });
+            }
+        }
 
         if let Some(st) = status_request
             && let Some(store) = gitword_store::Store::open(&folder)

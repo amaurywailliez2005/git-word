@@ -25,7 +25,7 @@ pub struct PageView {
     rx: Receiver<(PageKey, Option<PageImage>)>,
     /// Changement affiché (navigation « précédent / suivant »).
     change: usize,
-    /// Défilement demandé pour la prochaine image (gauche, droite).
+    /// Défilement demandé : [aller au changement `change`, aller à cette hauteur].
     scroll_to: [Option<f32>; 2],
 }
 
@@ -78,7 +78,7 @@ impl PageView {
     fn go_to_change(&mut self, k: usize) {
         self.change = k;
         // L'offset réel dépend de la largeur : on le calcule à l'affichage.
-        self.scroll_to = [Some(f32::NAN), Some(f32::NAN)];
+        self.scroll_to = [Some(f32::NAN), None];
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -104,9 +104,56 @@ impl PageView {
         let Some(pages) = self.pages.take() else {
             return;
         };
-        let n = pages.left.changed.len().max(pages.right.changed.len());
-        let (lc, rc) = (pages.left.changed.clone(), pages.right.changed.clone());
+        // Les changements, dans l'ordre des pages (rangées), des deux côtés à la fois.
+        let mut rows_changed: Vec<usize> = pages
+            .left
+            .changed
+            .iter()
+            .chain(&pages.right.changed)
+            .copied()
+            .collect();
+        rows_changed.sort_unstable();
+        rows_changed.dedup();
+        let n = rows_changed.len();
+        if self.change >= n.max(1) {
+            self.change = n.saturating_sub(1);
+        }
 
+        // Géométrie : une rangée par numéro de page, les deux côtés à la même hauteur,
+        // un seul défilement pour les deux.
+        let width = ui.available_width() - RULER - 4.0;
+        let col = ((width - GAP) / 2.0).max(150.0);
+        let page_w = col - 16.0;
+        let heights = |ps: &PagesSide| -> Vec<f32> {
+            ps.laid.as_ref().map_or_else(Vec::new, |l| {
+                (0..l.page_count())
+                    .map(|i| {
+                        let (w, h) = l.page_size(i);
+                        page_w * h / w.max(1.0)
+                    })
+                    .collect()
+            })
+        };
+        let (hl, hr) = (heights(&pages.left), heights(&pages.right));
+        let rows = hl.len().max(hr.len());
+        let row_h: Vec<f32> = (0..rows)
+            .map(|i| {
+                hl.get(i)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .max(hr.get(i).copied().unwrap_or(0.0))
+            })
+            .collect();
+        let mut row_top = Vec::with_capacity(rows + 1);
+        let mut y = 0.0;
+        for h in &row_h {
+            row_top.push(y);
+            y += h + GAP;
+        }
+        let total = y;
+        row_top.push(total);
+
+        // Barre de navigation.
         ui.horizontal(|ui| {
             if n > 0 {
                 if ui
@@ -115,7 +162,9 @@ impl PageView {
                 {
                     self.go_to_change(self.change - 1);
                 }
-                ui.label(format!("Changement {} sur {}", self.change + 1, n));
+                ui.label(
+                    RichText::new(format!("Changement {} sur {}", self.change + 1, n)).strong(),
+                );
                 if ui
                     .add_enabled(self.change + 1 < n, egui::Button::new("Suivant ▶"))
                     .clicked()
@@ -124,38 +173,137 @@ impl PageView {
                 }
                 ui.label(
                     RichText::new(format!(
-                        "Pages concernées : avant {} · après {}",
-                        list(&lc),
-                        list(&rc)
+                        "Pages : avant {} · après {}",
+                        list(&pages.left.changed),
+                        list(&pages.right.changed)
                     ))
                     .weak(),
                 );
+            } else {
+                ui.label(RichText::new("Les deux versions défilent ensemble.").weak());
             }
         });
         ui.add_space(4.0);
 
-        let width = ui.available_width();
-        let col = ((width - GAP) / 2.0).max(150.0);
-        let height = ui.available_height();
+        let ppp = ui.ctx().pixels_per_point();
+        let px = (((page_w * ppp) / 64.0).ceil() * 64.0).clamp(256.0, 1600.0) as u32;
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("pages-liees")
+            .auto_shrink(false);
+        if self.scroll_to[0].is_some()
+            && let Some(&row) = rows_changed.get(self.change)
+        {
+            area = area.vertical_scroll_offset((row_top[row] - 8.0).max(0.0));
+        } else if let Some(y) = self.scroll_to[1].filter(|y| y.is_finite()) {
+            area = area.vertical_scroll_offset(y.max(0.0));
+        }
+        self.scroll_to = [None, None];
+
         let mut acc = Frame::default();
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            for side in 0..2u8 {
-                let ps = if side == 0 { &pages.left } else { &pages.right };
-                let target = if ps.changed.is_empty() {
-                    None
-                } else {
-                    Some(ps.changed[self.change.min(ps.changed.len() - 1)])
-                };
-                ui.allocate_ui_with_layout(
-                    Vec2::new(col, height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.column(ui, side, ps, col, target, &mut acc);
-                    },
-                );
+        let full = ui.available_rect_before_wrap();
+        let ruler_rect =
+            egui::Rect::from_min_max(egui::pos2(full.max.x - RULER, full.min.y), full.max);
+        let mut view = (0.0, 1.0);
+        let mut scroll_ui = ui.new_child(egui::UiBuilder::new().max_rect(
+            egui::Rect::from_min_max(full.min, egui::pos2(full.max.x - RULER - 4.0, full.max.y)),
+        ));
+        let out = area.show_viewport(&mut scroll_ui, |ui, viewport| {
+            view = (viewport.min.y, viewport.max.y);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(2.0 * col + GAP, total), Sense::hover());
+            let painter = ui.painter_at(rect);
+            for i in 0..rows {
+                let top = row_top[i];
+                if top + row_h[i] < viewport.min.y - 400.0 || top > viewport.max.y + 400.0 {
+                    continue;
+                }
+                for side in 0..2u8 {
+                    let (ps, hs) = if side == 0 {
+                        (&pages.left, &hl)
+                    } else {
+                        (&pages.right, &hr)
+                    };
+                    let x = if side == 0 { 0.0 } else { col + GAP };
+                    let origin = rect.min + Vec2::new(x + 8.0, top);
+                    match (hs.get(i), &ps.laid) {
+                        (Some(h), Some(laid)) => {
+                            let r = egui::Rect::from_min_size(origin, Vec2::new(page_w, *h));
+                            self.page(&painter, r, side, i, ps, laid, px, &mut acc);
+                        }
+                        _ if i == 0 => {
+                            painter.text(
+                                origin + Vec2::new(page_w / 2.0, 60.0),
+                                egui::Align2::CENTER_CENTER,
+                                "Le document n'existe pas dans cette version.",
+                                egui::FontId::proportional(14.0),
+                                Color32::GRAY,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
             }
         });
+        ui.advance_cursor_after_rect(full);
+
+        // Règle à droite : où sont les changements dans tout le document ; un clic y va.
+        let painter = ui.painter_at(ruler_rect);
+        let vis = ui.visuals().clone();
+        painter.rect_filled(ruler_rect, 4.0, vis.faint_bg_color);
+        let scale = ruler_rect.height() / total.max(1.0);
+        let thumb = egui::Rect::from_min_max(
+            egui::pos2(ruler_rect.min.x, ruler_rect.min.y + view.0 * scale),
+            egui::pos2(
+                ruler_rect.max.x,
+                ruler_rect.min.y + view.1.min(total) * scale,
+            ),
+        );
+        painter.rect_filled(thumb, 3.0, vis.widgets.inactive.bg_fill);
+        for (side, ps) in [(0, &pages.left), (1, &pages.right)] {
+            let c = if side == 0 { RED } else { GREEN };
+            let half = ruler_rect.width() / 2.0;
+            for &p in &ps.changed {
+                if p >= rows {
+                    continue;
+                }
+                let y0 = ruler_rect.min.y + row_top[p] * scale;
+                let y1 = (ruler_rect.min.y + (row_top[p] + row_h[p]) * scale).max(y0 + 3.0);
+                let x0 = ruler_rect.min.x + side as f32 * half;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x0 + 1.0, y0),
+                        egui::pos2(x0 + half - 1.0, y1),
+                    ),
+                    1.0,
+                    c,
+                );
+            }
+        }
+        let resp = ui.interact(
+            ruler_rect,
+            ui.make_persistent_id("regle-pages"),
+            Sense::click_and_drag(),
+        );
+        if let Some(pos) = resp.interact_pointer_pos()
+            && (resp.clicked() || resp.dragged())
+        {
+            let y = (pos.y - ruler_rect.min.y) / scale - (view.1 - view.0) / 2.0;
+            self.scroll_to = [None, Some(y)];
+            ctx.request_repaint();
+        }
+        resp.on_hover_text("Rouge : retiré ou modifié (avant). Vert : ajouté ou modifié (après). Clique pour y aller.");
+        let _ = out;
+
+        // Le changement affiché suit le défilement.
+        if n > 0 && self.scroll_to == [None, None] {
+            let mid = (view.0 + view.1) / 2.0;
+            if let Some(k) = rows_changed
+                .iter()
+                .position(|&r| row_top[r] <= mid && mid < row_top[r + 1])
+            {
+                self.change = k;
+            }
+        }
 
         // Mémoire : on jette les images loin de l'écran.
         if self.textures.len() > KEEP {
@@ -166,114 +314,72 @@ impl PageView {
                 jobs::render_page(&ctx, laid, key.page, scale, self.tx.clone(), key);
             }
         }
-        // Le défilement demandé a été appliqué.
-        self.scroll_to = [None, None];
         self.pages = Some(pages);
     }
 
-    fn column(
+    #[allow(clippy::too_many_arguments)]
+    fn page(
         &self,
-        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        r: egui::Rect,
         side: u8,
+        i: usize,
         ps: &PagesSide,
-        col: f32,
-        target: Option<usize>,
+        laid: &Arc<Laid>,
+        px: u32,
         acc: &mut Frame,
     ) {
-        let Some(laid) = &ps.laid else {
-            ui.add_space(40.0);
-            ui.label(RichText::new("Le document n'existe pas dans cette version.").weak());
-            return;
+        let key = PageKey {
+            side,
+            page: i,
+            width: px,
+            generation: self.generation,
         };
-        let page_w = col - 16.0;
-        let sizes: Vec<(f32, f32)> = (0..laid.page_count()).map(|i| laid.page_size(i)).collect();
-        let heights: Vec<f32> = sizes.iter().map(|(w, h)| page_w * h / w.max(1.0)).collect();
-        let ppp = ui.ctx().pixels_per_point();
-        // Largeur de rendu arrondie : un petit redimensionnement ne refait pas tout.
-        let px = (((page_w * ppp) / 64.0).ceil() * 64.0).clamp(256.0, 2400.0) as u32;
-
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt(("pages", side))
-            .auto_shrink(false);
-        if let (Some(_), Some(t)) = (self.scroll_to[side as usize], target) {
-            let y: f32 = heights[..t.min(heights.len())]
-                .iter()
-                .map(|h| h + GAP)
-                .sum();
-            area = area.vertical_scroll_offset((y - 8.0).max(0.0));
-        }
-        area.show_viewport(ui, |ui, viewport| {
-            let total: f32 = heights.iter().map(|h| h + GAP).sum();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(col, total), Sense::hover());
-            let painter = ui.painter_at(rect);
-            let mut y = 0.0;
-            for (i, h) in heights.iter().enumerate() {
-                let top = y;
-                y += h + GAP;
-                if top + h < viewport.min.y - 400.0 || top > viewport.max.y + 400.0 {
-                    continue;
-                }
-                let r = egui::Rect::from_min_size(
-                    rect.min + Vec2::new(8.0, top),
-                    Vec2::new(page_w, *h),
-                );
-                let key = PageKey {
-                    side,
-                    page: i,
-                    width: px,
-                    generation: self.generation,
-                };
-                acc.visible.insert(key);
-                painter.rect_filled(
-                    r.translate(Vec2::new(2.0, 3.0)),
-                    2.0,
-                    Color32::from_black_alpha(40),
-                );
-                if let Some(tex) = self.textures.get(&key) {
-                    painter.image(
-                        tex.id(),
-                        r,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else {
-                    painter.rect_filled(r, 2.0, Color32::WHITE);
-                    painter.text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!("page {}…", i + 1),
-                        egui::FontId::proportional(13.0),
-                        Color32::GRAY,
-                    );
-                    if !self.pending.contains(&key) {
-                        acc.wanted
-                            .push((key, laid.clone(), px as f32 / sizes[i].0.max(1.0)));
-                    }
-                }
-                if ps.changed.contains(&i) {
-                    let c = if side == 0 {
-                        Color32::from_rgb(0xdc, 0x26, 0x26)
-                    } else {
-                        Color32::from_rgb(0x16, 0xa3, 0x4a)
-                    };
-                    painter.rect_stroke(r, 2.0, Stroke::new(2.0, c), StrokeKind::Outside);
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(r.min - Vec2::new(7.0, 0.0), Vec2::new(4.0, *h)),
-                        1.0,
-                        c,
-                    );
-                }
-                painter.text(
-                    r.right_bottom() + Vec2::new(-6.0, -6.0),
-                    egui::Align2::RIGHT_BOTTOM,
-                    format!("{}", i + 1),
-                    egui::FontId::proportional(11.0),
-                    Color32::from_gray(150),
-                );
+        acc.visible.insert(key);
+        painter.rect_filled(
+            r.translate(Vec2::new(0.0, 2.0)).expand(1.0),
+            4.0,
+            Color32::from_black_alpha(30),
+        );
+        if let Some(tex) = self.textures.get(&key) {
+            painter.image(
+                tex.id(),
+                r,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(r, 2.0, Color32::WHITE);
+            painter.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("page {}…", i + 1),
+                egui::FontId::proportional(13.0),
+                Color32::GRAY,
+            );
+            if !self.pending.contains(&key) {
+                let w = laid.page_size(i).0.max(1.0);
+                acc.wanted.push((key, laid.clone(), px as f32 / w));
             }
-        });
+        }
+        if ps.changed.contains(&i) {
+            let c = if side == 0 { RED } else { GREEN };
+            painter.rect_stroke(r, 2.0, Stroke::new(2.0, c), StrokeKind::Outside);
+        }
+        painter.text(
+            r.right_bottom() + Vec2::new(-6.0, -6.0),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("{}", i + 1),
+            egui::FontId::proportional(11.0),
+            Color32::from_gray(150),
+        );
     }
 }
+
+const RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
+const GREEN: Color32 = Color32::from_rgb(0x16, 0xa3, 0x4a);
+/// Largeur de la règle des changements, à droite.
+const RULER: f32 = 14.0;
 
 /// Ce qu'une image de l'affichage a vu : pages visibles et pages à rendre.
 #[derive(Default)]

@@ -50,7 +50,8 @@ fn main() {
     let result = eframe::run_native(
         "Git Word",
         options,
-        Box::new(|_cc| {
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx);
             // `gitword <dossier>` ouvre directement ce dossier.
             let pending = std::env::args_os()
                 .skip(1)
