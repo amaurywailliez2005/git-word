@@ -57,12 +57,22 @@ pub struct App {
     tag_dialog: Option<TagDialog>,
     restore_dialog: Option<RestoreDialog>,
     rename_dialog: Option<RenameDialog>,
+    history_query: String,
+    /// Filtres de la comparaison du texte : cacher texte, tableaux, images.
+    hide: [bool; 3],
     /// Document à mettre à la corbeille (confirmation).
     trash_dialog: Option<String>,
     notice: Option<(String, bool)>,
     /// L'écran d'accueil (les dossiers suivis) est affiché.
     show_home: bool,
     home: crate::home::Home,
+    /// Thème clair (sinon sombre), retenu entre deux lancements.
+    light: bool,
+    theme_applied: bool,
+    /// Fermeture demandée alors que des changements ne sont pas sauvegardés.
+    close_dialog: bool,
+    allow_close: bool,
+    quit_after_save: bool,
 }
 
 impl App {
@@ -71,6 +81,9 @@ impl App {
             show_home: pending.is_none(),
             pending,
             home: crate::home::Home::load(),
+            light: crate::home::config_dir()
+                .and_then(|d| std::fs::read_to_string(d.join("theme.txt")).ok())
+                .is_some_and(|t| t.trim() == "clair"),
             ..Default::default()
         }
     }
@@ -108,6 +121,15 @@ impl App {
                         }
                         break;
                     }
+                    Msg::Summary(text) => {
+                        self.job = None;
+                        if self.save_comment.trim().is_empty() {
+                            self.save_comment = text;
+                        } else {
+                            self.save_comment = format!("{}\n{text}", self.save_comment.trim_end());
+                        }
+                        break;
+                    }
                     Msg::Exported(r) => {
                         self.job = None;
                         let ok = r.is_ok();
@@ -119,6 +141,10 @@ impl App {
                         self.job = None;
                         let ok = r.is_ok();
                         self.notice = Some((r.unwrap_or_else(|e| format!("Échec : {e}")), ok));
+                        if ok && self.quit_after_save {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         if ok {
                             self.save_name.clear();
                             self.save_comment.clear();
@@ -372,6 +398,25 @@ fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.theme_applied {
+            ctx.set_theme(if self.light {
+                egui::Theme::Light
+            } else {
+                egui::Theme::Dark
+            });
+            self.theme_applied = true;
+        }
+        // Rappel : des changements ne sont pas sauvegardés.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.tracked && s.changes() > 0)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_dialog = true;
+        }
         if let Some(path) = self.pending.take() {
             self.open_folder(&ctx, path);
         }
@@ -468,6 +513,30 @@ impl App {
                     ui.label(RichText::new(folder.display().to_string()).weak());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let icon = if self.light { "☾" } else { "☀" };
+                    if ui
+                        .button(icon)
+                        .on_hover_text(if self.light {
+                            "Mode sombre"
+                        } else {
+                            "Mode clair"
+                        })
+                        .clicked()
+                    {
+                        self.light = !self.light;
+                        ctx.set_theme(if self.light {
+                            egui::Theme::Light
+                        } else {
+                            egui::Theme::Dark
+                        });
+                        if let Some(d) = crate::home::config_dir() {
+                            let _ = std::fs::create_dir_all(&d);
+                            let _ = std::fs::write(
+                                d.join("theme.txt"),
+                                if self.light { "clair" } else { "sombre" },
+                            );
+                        }
+                    }
                     let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
                     if tracked
                         && ui
@@ -494,6 +563,7 @@ impl App {
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut summary_request: Option<Job> = None;
         egui::Panel::left("gauche").default_size(340.0).min_size(280.0).show(ui, |ui| {
             ui.add_space(8.0);
             let Some(state) = &self.state else { return };
@@ -523,7 +593,28 @@ impl App {
                             .hint_text("ex. Nouveaux tarifs 2027")
                             .desired_width(f32::INFINITY),
                     );
-                    ui.label(RichText::new("Commentaire (facultatif)").strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Commentaire (facultatif)").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    changes > 0 && !self.busy(),
+                                    egui::Button::new("Résumer").small(),
+                                )
+                                .on_hover_text("Écrit dans le commentaire ce qui a changé, document par document")
+                                .clicked()
+                                && let (Some(f), Some(st)) = (self.folder.clone(), self.state.as_ref())
+                            {
+                                summary_request = Some(jobs::summarize(
+                                    ctx,
+                                    f,
+                                    st.status.clone(),
+                                    st.meta.clone(),
+                                    st.versions.first().cloned(),
+                                ));
+                            }
+                        });
+                    });
                     ui.add(
                         egui::TextEdit::multiline(&mut self.save_comment)
                             .hint_text("Pourquoi ces changements ?")
@@ -544,7 +635,7 @@ impl App {
                         && let Some(f) = self.folder.clone()
                     {
                         let name = if self.save_name.trim().is_empty() {
-                            format!("Sauvegarde du {}", chrono::Local::now().format("%d/%m/%Y %H:%M"))
+                            default_save_name()
                         } else {
                             self.save_name.clone()
                         };
@@ -559,6 +650,9 @@ impl App {
                 self.history_list(ui, ctx);
             }
         });
+        if let Some(job) = summary_request {
+            self.job = Some(job);
+        }
     }
 
     fn documents_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -672,17 +766,43 @@ impl App {
             }
             ui.add_space(6.0);
         }
-        ui.label(
-            RichText::new("HISTORIQUE DES VERSIONS")
-                .small()
-                .strong()
-                .weak(),
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("HISTORIQUE DES VERSIONS")
+                    .small()
+                    .strong()
+                    .weak(),
+            );
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.history_query)
+                .hint_text("Rechercher (nom, commentaire, version, date)")
+                .desired_width(f32::INFINITY),
         );
+        let q = self.history_query.trim().to_lowercase();
+        let selected = self.selected.clone();
+        let mut compare = None;
         egui::ScrollArea::vertical()
             .id_salt("historique")
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                let mut shown = 0;
                 for v in self.versions() {
+                    let when = date(v.created);
+                    if !q.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {}",
+                            v.name,
+                            v.comment,
+                            v.tag.as_deref().unwrap_or(""),
+                            when
+                        )
+                        .to_lowercase();
+                        if !hay.contains(&q) {
+                            continue;
+                        }
+                    }
+                    shown += 1;
                     ui.horizontal_wrapped(|ui| {
                         if let Some(t) = &v.tag {
                             badge(ui, t, Color32::from_rgb(0x7c, 0x3a, 0xed));
@@ -690,22 +810,37 @@ impl App {
                         if v.tag.as_deref() != Some(v.name.as_str()) {
                             ui.label(RichText::new(&v.name).strong());
                         }
+                        if let Some(rel) = &selected
+                            && self.entry(rel, v).is_some()
+                            && ui
+                                .small_button("Comparer")
+                                .on_hover_text(
+                                    "Compare cette version du document avec le document actuel",
+                                )
+                                .clicked()
+                        {
+                            compare = Some(v.id);
+                        }
                     });
                     if !v.comment.is_empty() {
                         ui.label(RichText::new(&v.comment).italics());
                     }
                     ui.label(
-                        RichText::new(format!(
-                            "{} · {} document(s)",
-                            date(v.created),
-                            v.files.len()
-                        ))
-                        .small()
-                        .weak(),
+                        RichText::new(format!("{when} · {} document(s)", v.files.len()))
+                            .small()
+                            .weak(),
                     );
                     ui.add_space(6.0);
                 }
+                if shown == 0 && !q.is_empty() {
+                    ui.label(RichText::new("Aucune version ne correspond.").weak());
+                }
             });
+        if let Some(id) = compare {
+            self.left = Some(Side::Saved(id));
+            self.right = Some(Side::Now);
+            self.start_diff(ctx);
+        }
     }
 
     fn central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -977,7 +1112,16 @@ impl App {
             ui.label(RichText::new("Le texte et les images sont identiques entre ces deux versions (la mise en forme a peut-être changé).").weak());
         }
         if self.text_mode {
-            crate::diffview::show(ui, &diff.rows);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Montrer :").weak());
+                for (i, name) in ["Texte", "Tableaux", "Images"].iter().enumerate() {
+                    let mut on = !self.hide[i];
+                    if ui.checkbox(&mut on, *name).changed() {
+                        self.hide[i] = !on;
+                    }
+                }
+            });
+            crate::diffview::show(ui, &diff.rows, self.hide);
         } else if self.pages.is_for(&rel) {
             self.pages.show(ui);
         } else if let Some(e) = &self.pages_error {
@@ -1039,6 +1183,52 @@ impl App {
             }
             if close {
                 self.tag_dialog = None;
+            }
+        }
+
+        if self.close_dialog {
+            let changes = self.state.as_ref().map_or(0, |s| s.changes());
+            let mut close = false;
+            egui::Window::new("Changements non sauvegardés")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "{changes} document(s) ont changé depuis la dernière sauvegarde."
+                    ));
+                    ui.label("Veux-tu sauvegarder cette version avant de quitter ?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        if ui.button("Quitter sans sauvegarder").clicked() {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy(),
+                                egui::Button::new(RichText::new("Sauvegarder et quitter").strong()),
+                            )
+                            .clicked()
+                            && let Some(f) = self.folder.clone()
+                        {
+                            let name = if self.save_name.trim().is_empty() {
+                                default_save_name()
+                            } else {
+                                self.save_name.clone()
+                            };
+                            self.quit_after_save = true;
+                            self.job =
+                                Some(jobs::save(ctx, f, name, self.save_comment.clone(), None));
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.close_dialog = false;
             }
         }
 
@@ -1180,6 +1370,14 @@ impl App {
 }
 
 /// Propose le numéro suivant : après « Version 1.0 », « Version 2.0 ».
+/// Nom proposé quand on ne nomme pas une sauvegarde.
+fn default_save_name() -> String {
+    format!(
+        "Sauvegarde du {}",
+        chrono::Local::now().format("%d/%m/%Y %H:%M")
+    )
+}
+
 fn next_tag(versions: &[Version]) -> String {
     let last = versions.iter().find_map(|v| v.tag.clone());
     let major = last

@@ -11,7 +11,7 @@
 //!   versions/000001.json  une sauvegarde : nom, commentaire, version, fichiers
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -238,11 +238,13 @@ impl Store {
             let st = match base.and_then(|b| b.files.get(rel)) {
                 None => Status::Added,
                 Some(e) if e.size == *size && e.mtime == *mtime => Status::Unchanged,
-                Some(e) if e.size != *size => Status::Modified,
-                Some(e) => match hash_file(&self.root.join(rel)) {
-                    Ok(h) if h == e.hash => Status::Unchanged,
-                    _ => Status::Modified,
-                },
+                Some(e) => {
+                    if same_content_cached(&self.root.join(rel), *size, *mtime, e) {
+                        Status::Unchanged
+                    } else {
+                        Status::Modified
+                    }
+                }
             };
             out.insert(rel.clone(), st);
         }
@@ -519,6 +521,67 @@ impl Store {
 }
 
 /// Une partie du document en cours (dans le dossier, pas dans l'historique).
+/// Vrai si le fichier a le même contenu que `entry` : mêmes octets, ou (pour un .docx)
+/// mêmes parties une fois décompressées. Word, ou un retour à une version, peut réécrire un
+/// fichier identique avec une autre compression : ce n'est pas un changement.
+pub fn same_content(path: &Path, entry: &FileEntry) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if hex(&Sha256::digest(&bytes)) == entry.hash {
+        return true;
+    }
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(&bytes)) else {
+        return false;
+    };
+    let mut expected: BTreeMap<&str, &str> = entry
+        .parts
+        .iter()
+        .map(|p| (p.name.as_str(), p.hash.as_str()))
+        .collect();
+    for i in 0..zip.len() {
+        let Ok(mut f) = zip.by_index(i) else {
+            return false;
+        };
+        if f.is_dir() {
+            continue;
+        }
+        let Ok(name) = f.name().map(|n| n.to_string()) else {
+            return false;
+        };
+        let mut data = Vec::with_capacity(f.size() as usize);
+        if f.read_to_end(&mut data).is_err() {
+            return false;
+        }
+        match expected.remove(name.as_str()) {
+            Some(h) if h == hex(&Sha256::digest(&data)) => {}
+            _ => return false,
+        }
+    }
+    expected.is_empty()
+}
+
+/// [`same_content`], retenu tant que le fichier ne bouge pas (le dossier est revérifié
+/// toutes les quelques secondes).
+fn same_content_cached(path: &Path, size: u64, mtime: i128, entry: &FileEntry) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, u64, i128, String);
+    static CACHE: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    let key = (path.to_path_buf(), size, mtime, entry.hash.clone());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().ok().and_then(|c| c.get(&key).copied()) {
+        return v;
+    }
+    let v = same_content(path, entry);
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 10_000 {
+            c.clear();
+        }
+        c.insert(key, v);
+    }
+    v
+}
+
 pub fn read_current_part(path: &Path, name: &str) -> Result<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
     let mut f = zip.by_name(name)?;
@@ -718,6 +781,34 @@ mod tests {
 #[cfg(test)]
 mod meta_tests {
     use super::*;
+
+    #[test]
+    fn meme_contenu_autre_compression() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("gw-same-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let make = |method| {
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let o = zip::write::SimpleFileOptions::default().compression_method(method);
+            z.start_file("word/document.xml", o).unwrap();
+            z.write_all(b"<w:document>bonjour bonjour bonjour</w:document>")
+                .unwrap();
+            z.finish().unwrap().into_inner()
+        };
+        fs::write(root.join("A.docx"), make(zip::CompressionMethod::Deflated)).unwrap();
+        let store = Store::init(&root).unwrap();
+        let v = store
+            .save("v1", "", &["A.docx".into()], &mut |_, _| {})
+            .unwrap();
+        fs::write(root.join("A.docx"), make(zip::CompressionMethod::Stored)).unwrap();
+        let e = &v.files["A.docx"];
+        assert!(same_content(&root.join("A.docx"), e));
+        let meta = fs::metadata(root.join("A.docx")).unwrap();
+        let st = store.status(Some(&v), &[("A.docx".into(), meta.len(), mtime_of(&meta))]);
+        assert_eq!(st["A.docx"], Status::Unchanged);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn renommer_et_corbeille() {

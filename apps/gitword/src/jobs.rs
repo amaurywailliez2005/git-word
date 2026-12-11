@@ -79,6 +79,7 @@ pub enum Msg {
     Pages(Result<PagesResult, String>),
     Restored(Result<String, String>),
     Exported(Result<String, String>),
+    Summary(String),
 }
 
 pub struct Job {
@@ -395,6 +396,66 @@ pub struct PageKey {
     pub page: usize,
     pub width: u32,
     pub generation: u64,
+}
+
+/// Résume les changements depuis la dernière sauvegarde, document par document.
+pub fn summarize(
+    ctx: &egui::Context,
+    root: PathBuf,
+    status: BTreeMap<String, Status>,
+    meta: DocMeta,
+    latest: Option<Version>,
+) -> Job {
+    spawn(ctx, false, "Résumé des changements…", move |tx| {
+        let store = Store::open(&root);
+        let mut lines = Vec::new();
+        let short = |rel: &str| {
+            let f = rel.rsplit('/').next().unwrap_or(rel);
+            f.rsplit_once('.').map_or(f, |(s, _)| s).to_string()
+        };
+        for (rel, st) in &status {
+            let line = match st {
+                Status::Unchanged => continue,
+                Status::Added => "nouveau document".to_string(),
+                Status::Deleted => "retiré du dossier".to_string(),
+                Status::Modified => {
+                    let mut parts = Vec::new();
+                    if let Some(old) = meta.renamed_from.get(rel) {
+                        parts.push(format!("renommé (avant : {})", short(old)));
+                    }
+                    let saved = latest
+                        .as_ref()
+                        .and_then(|v| meta.entry_in(rel, v))
+                        .zip(store.as_ref())
+                        .and_then(|(e, s)| s.part(e, "word/document.xml").ok());
+                    let now =
+                        gitword_store::read_current_part(&root.join(rel), "word/document.xml").ok();
+                    match (saved, now) {
+                        (Some(a), Some(b)) => {
+                            let (_, sum) = gitword_diff::compare(
+                                &gitword_diff::paragraphs(&a),
+                                &gitword_diff::paragraphs(&b),
+                                0,
+                            );
+                            if !sum.is_empty() {
+                                parts.push(sum.sentence());
+                            } else if parts.is_empty() {
+                                parts.push("mise en forme modifiée".into());
+                            }
+                        }
+                        _ => {
+                            if parts.is_empty() {
+                                parts.push("modifié".into());
+                            }
+                        }
+                    }
+                    parts.join(", ")
+                }
+            };
+            lines.push(format!("• {} : {line}", short(rel)));
+        }
+        let _ = tx.send(Msg::Summary(lines.join("\n")));
+    })
 }
 
 /// Ce qu'on exporte.

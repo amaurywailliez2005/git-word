@@ -366,6 +366,11 @@ fn folder_info(f: &Path) -> FolderInfo {
 
 /// Où l'on retient la liste des dossiers.
 fn config_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("dossiers.json"))
+}
+
+/// Le dossier des réglages de Git Word.
+pub fn config_dir() -> Option<PathBuf> {
     let base = if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
@@ -375,5 +380,5 @@ fn config_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     }?;
-    Some(base.join("GitWord").join("dossiers.json"))
+    Some(base.join("GitWord"))
 }

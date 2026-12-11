@@ -5,7 +5,51 @@ use gitword_diff::{Para, Row, Span};
 
 use crate::theme::{DiffColors, diff_colors};
 
-pub fn show(ui: &mut egui::Ui, rows: &[Row]) {
+/// Le genre d'un changement, pour les filtres : 0 texte, 1 tableau, 2 image.
+fn kind(row: &Row) -> Option<usize> {
+    let image_only = |p: &Para| p.images > 0 && p.text.is_empty();
+    match row {
+        Row::Same(_) | Row::Skipped(_) => None,
+        Row::Removed(p) | Row::Added(p) => Some(if p.in_table {
+            1
+        } else if image_only(p) {
+            2
+        } else {
+            0
+        }),
+        Row::Changed { old, new, in_table } => Some(if *in_table {
+            1
+        } else if old
+            .iter()
+            .chain(new)
+            .filter(|s| s.changed)
+            .all(|s| s.text.contains("[image") || s.text.trim().is_empty())
+        {
+            2
+        } else {
+            0
+        }),
+    }
+}
+
+/// `hide` : cacher les changements de texte, de tableaux, d'images. Dès qu'un filtre est
+/// actif, seules les lignes changées qui restent sont montrées.
+pub fn show(ui: &mut egui::Ui, rows: &[Row], hide: [bool; 3]) {
+    let filtered: Vec<Row>;
+    let rows = if hide.iter().any(|h| *h) {
+        filtered = rows
+            .iter()
+            .filter(|r| kind(r).is_some_and(|k| !hide[k]))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            ui.label(RichText::new("Aucun changement de ce genre.").weak());
+            return;
+        }
+        &filtered[..]
+    } else {
+        rows
+    };
     let colors = diff_colors(ui.visuals());
     let width = ui.available_width();
     let col = ((width - 24.0) / 2.0).max(200.0);
