@@ -30,7 +30,7 @@ fn main() {
     for &i in pages.iter().take(3) {
         let p = laid.render(i, 1.0).unwrap();
         let mut ppm = format!("P6\n{} {}\n255\n", p.width, p.height).into_bytes();
-        for px in p.rgba.chunks(4) {
+        for px in p.rgba.as_chunks::<4>().0 {
             ppm.extend_from_slice(&px[..3]);
         }
         std::fs::write(out.join(format!("p{}.ppm", i + 1)), ppm).unwrap();

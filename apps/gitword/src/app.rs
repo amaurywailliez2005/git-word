@@ -93,6 +93,13 @@ impl App {
                         }
                         break;
                     }
+                    Msg::Exported(r) => {
+                        self.job = None;
+                        let ok = r.is_ok();
+                        self.notice =
+                            Some((r.unwrap_or_else(|e| format!("Échec de l'export : {e}")), ok));
+                        break;
+                    }
                     Msg::Saved(r) | Msg::Restored(r) => {
                         self.job = None;
                         let ok = r.is_ok();
@@ -222,6 +229,62 @@ impl App {
         if uses_now && stamp(&folder.join(&rel)) != self.diff_stamp {
             self.start_diff(ctx);
         }
+    }
+
+    /// Demande où enregistrer, puis lance l'export.
+    fn start_export(
+        &mut self,
+        ctx: &egui::Context,
+        folder: &std::path::Path,
+        rel: &str,
+        kind: jobs::ExportKind,
+        side: Side,
+        review: bool,
+    ) {
+        let version = match side {
+            Side::Saved(id) => self.versions().iter().find(|v| v.id == id).cloned(),
+            Side::Now => None,
+        };
+        let ext = if kind == jobs::ExportKind::Word {
+            "docx"
+        } else {
+            "pdf"
+        };
+        let name = export_name(
+            rel,
+            version.as_ref(),
+            if review { "_Relecture" } else { "" },
+            ext,
+        );
+        let start_dir = folder
+            .join(rel)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let Some(dest) = rfd::FileDialog::new()
+            .set_directory(start_dir)
+            .set_file_name(name)
+            .add_filter(if ext == "pdf" { "PDF" } else { "Word" }, &[ext])
+            .save_file()
+        else {
+            return;
+        };
+        self.job = Some(if review {
+            match self.pages.review_laid(rel) {
+                Some(laid) => jobs::export_review(ctx, laid, dest),
+                None => return,
+            }
+        } else {
+            jobs::export(
+                ctx,
+                folder.to_path_buf(),
+                rel.to_string(),
+                side,
+                self.versions().to_vec(),
+                kind,
+                dest,
+            )
+        });
     }
 
     fn version_label(&self, side: Side) -> String {
@@ -578,6 +641,8 @@ impl App {
             .iter()
             .any(|f| f.relative == rel && f.open_in_word);
         let path = folder.join(&rel);
+        let tracked = state.tracked;
+        let mut export_request: Option<(jobs::ExportKind, Side, bool)> = None;
 
         // En-tête : nom, état, actions.
         ui.horizontal_wrapped(|ui| {
@@ -600,9 +665,39 @@ impl App {
                     let _ = reveal_in_folder(&path);
                 }
             }
+            if tracked && !self.busy() {
+                let side = self.right.unwrap_or(Side::Now);
+                let review = self.pages.review_laid(&rel);
+                ui.menu_button("Exporter…", |ui| {
+                    ui.label(
+                        RichText::new(format!("Version de droite : {}", self.version_label(side)))
+                            .small()
+                            .weak(),
+                    );
+                    if ui.button("En Word (.docx)").clicked() {
+                        export_request = Some((jobs::ExportKind::Word, side, false));
+                    }
+                    if ui.button("En PDF").clicked() {
+                        export_request = Some((jobs::ExportKind::Pdf, side, false));
+                    }
+                    let r = ui
+                        .add_enabled(
+                            review.is_some(),
+                            egui::Button::new("PDF de relecture (changements en vert)"),
+                        )
+                        .on_disabled_hover_text("Ouvre d'abord la comparaison en mode « Pages ».");
+                    if r.clicked() {
+                        export_request = Some((jobs::ExportKind::Pdf, side, true));
+                    }
+                });
+            }
         });
 
-        if !state.tracked {
+        if let Some((kind, side, review)) = export_request {
+            self.start_export(ctx, &folder, &rel, kind, side, review);
+        }
+
+        if !tracked {
             ui.label("Commence le suivi pour pouvoir comparer les versions de ce document.");
             return;
         }
@@ -818,6 +913,41 @@ impl App {
 }
 
 /// Propose le numéro suivant : après « Version 1.0 », « Version 2.0 ».
+/// Nom d'un export : `Document_Version-2.0_2026-12-11.pdf`, `Document_Sauvegarde-7_….docx`,
+/// ou `Document_Actuel_….pdf` pour le document tel qu'il est dans le dossier.
+fn export_name(rel: &str, v: Option<&Version>, suffix: &str, ext: &str) -> String {
+    let file = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let label = match v {
+        Some(v) => match &v.tag {
+            Some(t) => {
+                let t = t.trim();
+                let t = t.strip_prefix("Version").unwrap_or(t).trim();
+                format!("Version-{t}")
+            }
+            None => format!("Sauvegarde-{}", v.id),
+        },
+        None => "Actuel".to_string(),
+    };
+    let when = v
+        .and_then(|v| chrono::DateTime::from_timestamp(v.created, 0))
+        .map(|d| d.with_timezone(&chrono::Local))
+        .unwrap_or_else(chrono::Local::now)
+        .format("%Y-%m-%d");
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if "/\\:*?\"<>|".contains(c) || c.is_whitespace() {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+    };
+    format!("{}_{}{suffix}_{when}.{ext}", stem, clean(&label))
+}
+
 fn next_tag(versions: &[Version]) -> String {
     let last = versions.iter().find_map(|v| v.tag.clone());
     let major = last
@@ -828,4 +958,28 @@ fn next_tag(versions: &[Version]) -> String {
         })
         .and_then(|n| n.parse::<u32>().ok());
     format!("Version {}.0", major.map_or(1, |m| m + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nom_des_exports() {
+        let mut v = Version {
+            id: 7,
+            name: "Relecture".into(),
+            comment: String::new(),
+            tag: Some("Version 2.0".into()),
+            created: 1_765_000_000,
+            files: Default::default(),
+        };
+        let n = export_name("cours/Carnet du chef.docx", Some(&v), "", "pdf");
+        assert!(n.starts_with("Carnet du chef_Version-2.0_20"), "{n}");
+        assert!(n.ends_with(".pdf"));
+        v.tag = None;
+        let n = export_name("Carnet.docx", Some(&v), "_Relecture", "pdf");
+        assert!(n.starts_with("Carnet_Sauvegarde-7_Relecture_20"), "{n}");
+        assert!(export_name("A.doc", None, "", "docx").starts_with("A_Actuel_"));
+    }
 }

@@ -36,6 +36,16 @@ impl Laid {
         self.layout.pages.len()
     }
 
+    /// Le document en PDF, tel qu'il est mis en page ici (avec ses éventuels surlignages).
+    pub fn pdf(&self) -> Result<Vec<u8>, String> {
+        wordcraft_pdf::export_layout(
+            &self.doc,
+            &self.layout,
+            &wordcraft_pdf::PdfOptions::default(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// Taille de la page `index`, en points.
     pub fn page_size(&self, index: usize) -> (f32, f32) {
         self.layout
@@ -55,7 +65,7 @@ impl Laid {
                     let need = (p.width as usize * 3 / 10).max(8);
                     p.rgba.chunks_exact(p.width as usize * 4).any(|row| {
                         let mut run = 0;
-                        row.chunks_exact(4).any(|px| {
+                        row.as_chunks::<4>().0.iter().any(|px| {
                             let same = px[..3].iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 3);
                             run = if same { run + 1 } else { 0 };
                             run >= need
@@ -87,6 +97,11 @@ fn log_ms(what: &str, t: Instant) {
     if std::env::var_os("GITWORD_DEBUG").is_some() {
         eprintln!("{what} : {} ms", t.elapsed().as_millis());
     }
+}
+
+/// Un .docx en PDF.
+pub fn to_pdf(docx: &[u8]) -> Result<Vec<u8>, String> {
+    Laid::open(docx)?.pdf()
 }
 
 /// Le `word/document.xml` d'un .docx.

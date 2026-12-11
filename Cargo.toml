@@ -14,11 +14,11 @@ wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a
 wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
 wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
 wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
+wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
 gitword-core = { path = "crates/gitword-core" }
 gitword-store = { path = "crates/gitword-store" }
 gitword-diff = { path = "crates/gitword-diff" }
 gitword-render = { path = "crates/gitword-render" }
-gitword-update = { path = "crates/gitword-update" }
 eframe = "0.38"
 rfd = "0.18"
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -36,3 +36,7 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Le PDF de WordCraft a besoin de sa version de krilla (comme dans le dépôt WordCraft).
+[patch.crates-io]
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320" }

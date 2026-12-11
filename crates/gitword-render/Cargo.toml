@@ -11,6 +11,7 @@ wordcraft-doc.workspace = true
 wordcraft-docx.workspace = true
 wordcraft-layout.workspace = true
 wordcraft-render.workspace = true
+wordcraft-pdf.workspace = true
 zip.workspace = true
 image.workspace = true
 

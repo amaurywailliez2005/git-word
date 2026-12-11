@@ -54,6 +54,7 @@ pub enum Msg {
     Diff(Result<DiffResult, String>),
     Pages(Result<PagesResult, String>),
     Restored(Result<String, String>),
+    Exported(Result<String, String>),
 }
 
 pub struct Job {
@@ -356,6 +357,57 @@ pub struct PageKey {
     pub page: usize,
     pub width: u32,
     pub generation: u64,
+}
+
+/// Ce qu'on exporte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    Word,
+    Pdf,
+}
+
+/// Exporte un côté (document actuel ou sauvegarde) en Word ou en PDF vers `dest`.
+pub fn export(
+    ctx: &egui::Context,
+    root: PathBuf,
+    rel: String,
+    side: Side,
+    versions: Vec<Version>,
+    kind: ExportKind,
+    dest: PathBuf,
+) -> Job {
+    spawn(ctx, false, "Export…", move |tx| {
+        let result = (|| -> Result<String, String> {
+            let store = Store::open(&root);
+            let docx = docx_bytes(store.as_ref(), &root, &rel, side, &versions)?;
+            if docx.is_empty() {
+                return Err("Ce document n'existe pas dans cette version.".into());
+            }
+            let bytes = match kind {
+                ExportKind::Word => docx,
+                ExportKind::Pdf => gitword_render::to_pdf(&docx)?,
+            };
+            write_file(&dest, &bytes)
+        })();
+        let _ = tx.send(Msg::Exported(result));
+    })
+}
+
+/// Écrit le PDF de relecture : la version de droite avec ses changements surlignés.
+pub fn export_review(ctx: &egui::Context, laid: Arc<gitword_render::Laid>, dest: PathBuf) -> Job {
+    spawn(ctx, false, "PDF de relecture…", move |tx| {
+        let result = laid.pdf().and_then(|b| write_file(&dest, &b));
+        let _ = tx.send(Msg::Exported(result));
+    })
+}
+
+fn write_file(dest: &Path, bytes: &[u8]) -> Result<String, String> {
+    std::fs::write(dest, bytes).map_err(|e| format!("{} : {e}", dest.display()))?;
+    Ok(format!(
+        "Exporté : {}",
+        dest.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    ))
 }
 
 /// Remet un document comme dans une sauvegarde, après avoir sauvegardé l'état actuel s'il a changé.

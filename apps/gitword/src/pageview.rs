@@ -63,6 +63,14 @@ impl PageView {
         self.go_to_change(0);
     }
 
+    /// La version de droite, mise en page avec ses changements surlignés (pour le PDF de relecture).
+    pub fn review_laid(&self, rel: &str) -> Option<Arc<Laid>> {
+        self.pages
+            .as_ref()
+            .filter(|p| p.rel == rel)
+            .and_then(|p| p.right.laid.clone())
+    }
+
     pub fn is_for(&self, rel: &str) -> bool {
         self.pages.as_ref().is_some_and(|p| p.rel == rel)
     }
