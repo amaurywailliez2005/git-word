@@ -52,17 +52,24 @@ pub struct App {
     tag_dialog: Option<TagDialog>,
     restore_dialog: Option<RestoreDialog>,
     notice: Option<(String, bool)>,
+    /// L'écran d'accueil (les dossiers suivis) est affiché.
+    show_home: bool,
+    home: crate::home::Home,
 }
 
 impl App {
     pub fn new(pending: Option<PathBuf>) -> Self {
         App {
+            show_home: pending.is_none(),
             pending,
+            home: crate::home::Home::load(),
             ..Default::default()
         }
     }
 
     fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.home.remember(&path);
+        self.show_home = false;
         self.folder = Some(path.clone());
         self.state = None;
         self.selected = None;
@@ -250,7 +257,7 @@ impl App {
         } else {
             "pdf"
         };
-        let name = export_name(
+        let name = jobs::export_name(
             rel,
             version.as_ref(),
             if review { "_Relecture" } else { "" },
@@ -362,6 +369,43 @@ impl eframe::App for App {
         }
 
         self.top_bar(ui, &ctx);
+        if self.show_home || self.folder.is_none() {
+            let busy = self.busy();
+            let mut action = None;
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_max_width(900.0);
+                action = self.home.show(ui, busy);
+            });
+            match action {
+                Some(crate::home::Action::Open(p)) => self.open_folder(&ctx, p),
+                Some(crate::home::Action::Add) => {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        self.open_folder(&ctx, p);
+                    }
+                }
+                Some(crate::home::Action::Extract(folders)) => {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Où enregistrer les PDF ?")
+                        .pick_folder()
+                    {
+                        self.job = Some(jobs::extract_pdfs(&ctx, folders, dest));
+                    }
+                }
+                None => {}
+            }
+            if let Some(job) = &self.job
+                && !job.silent
+            {
+                egui::Panel::bottom("progres").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(&job.progress);
+                    });
+                });
+            }
+            self.dialogs(&ctx);
+            return;
+        }
         if self.folder.is_some() && self.state.is_some() {
             self.left_panel(ui, &ctx);
         }
@@ -378,6 +422,17 @@ impl App {
                 ui.label(RichText::new("Git").strong().size(18.0));
                 ui.label(RichText::new("Word").strong().size(18.0).color(ORANGE));
                 ui.add_space(16.0);
+                if self.folder.is_some()
+                    && ui
+                        .selectable_label(self.show_home, "Accueil")
+                        .on_hover_text("Tous tes dossiers")
+                        .clicked()
+                {
+                    self.show_home = !self.show_home;
+                }
+                if self.folder.is_some() && self.show_home {
+                    ui.label(RichText::new("·").weak());
+                }
                 if ui.button("Ouvrir un dossier…").clicked()
                     && let Some(path) = rfd::FileDialog::new().pick_folder()
                 {
@@ -913,41 +968,6 @@ impl App {
 }
 
 /// Propose le numéro suivant : après « Version 1.0 », « Version 2.0 ».
-/// Nom d'un export : `Document_Version-2.0_2026-12-11.pdf`, `Document_Sauvegarde-7_….docx`,
-/// ou `Document_Actuel_….pdf` pour le document tel qu'il est dans le dossier.
-fn export_name(rel: &str, v: Option<&Version>, suffix: &str, ext: &str) -> String {
-    let file = rel.rsplit('/').next().unwrap_or(rel);
-    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-    let label = match v {
-        Some(v) => match &v.tag {
-            Some(t) => {
-                let t = t.trim();
-                let t = t.strip_prefix("Version").unwrap_or(t).trim();
-                format!("Version-{t}")
-            }
-            None => format!("Sauvegarde-{}", v.id),
-        },
-        None => "Actuel".to_string(),
-    };
-    let when = v
-        .and_then(|v| chrono::DateTime::from_timestamp(v.created, 0))
-        .map(|d| d.with_timezone(&chrono::Local))
-        .unwrap_or_else(chrono::Local::now)
-        .format("%Y-%m-%d");
-    let clean = |s: &str| {
-        s.chars()
-            .map(|c| {
-                if "/\\:*?\"<>|".contains(c) || c.is_whitespace() {
-                    '-'
-                } else {
-                    c
-                }
-            })
-            .collect::<String>()
-    };
-    format!("{}_{}{suffix}_{when}.{ext}", stem, clean(&label))
-}
-
 fn next_tag(versions: &[Version]) -> String {
     let last = versions.iter().find_map(|v| v.tag.clone());
     let major = last
@@ -974,12 +994,12 @@ mod tests {
             created: 1_765_000_000,
             files: Default::default(),
         };
-        let n = export_name("cours/Carnet du chef.docx", Some(&v), "", "pdf");
+        let n = jobs::export_name("cours/Carnet du chef.docx", Some(&v), "", "pdf");
         assert!(n.starts_with("Carnet du chef_Version-2.0_20"), "{n}");
         assert!(n.ends_with(".pdf"));
         v.tag = None;
-        let n = export_name("Carnet.docx", Some(&v), "_Relecture", "pdf");
+        let n = jobs::export_name("Carnet.docx", Some(&v), "_Relecture", "pdf");
         assert!(n.starts_with("Carnet_Sauvegarde-7_Relecture_20"), "{n}");
-        assert!(export_name("A.doc", None, "", "docx").starts_with("A_Actuel_"));
+        assert!(jobs::export_name("A.doc", None, "", "docx").starts_with("A_Actuel_"));
     }
 }

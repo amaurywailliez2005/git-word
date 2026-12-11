@@ -13,3 +13,4 @@ gitword-render = { workspace = true }
 eframe = { workspace = true }
 rfd = { workspace = true }
 chrono = { workspace = true }
+serde_json = { workspace = true }

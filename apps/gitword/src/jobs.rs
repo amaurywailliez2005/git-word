@@ -410,6 +410,125 @@ fn write_file(dest: &Path, bytes: &[u8]) -> Result<String, String> {
     ))
 }
 
+/// Nom d'un export : `Document_Version-2.0_2026-12-11.pdf`, `Document_Sauvegarde-7_….docx`,
+/// ou `Document_Actuel_….pdf` pour le document tel qu'il est dans le dossier.
+pub fn export_name(rel: &str, v: Option<&Version>, suffix: &str, ext: &str) -> String {
+    let file = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let label = match v {
+        Some(v) => match &v.tag {
+            Some(t) => {
+                let t = t.trim();
+                let t = t.strip_prefix("Version").unwrap_or(t).trim();
+                format!("Version-{t}")
+            }
+            None => format!("Sauvegarde-{}", v.id),
+        },
+        None => "Actuel".to_string(),
+    };
+    let when = v
+        .and_then(|v| chrono::DateTime::from_timestamp(v.created, 0))
+        .map(|d| d.with_timezone(&chrono::Local))
+        .unwrap_or_else(chrono::Local::now)
+        .format("%Y-%m-%d");
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if "/\\:*?\"<>|".contains(c) || c.is_whitespace() {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+    };
+    format!("{}_{}{suffix}_{when}.{ext}", stem, clean(&label))
+}
+
+/// « Extraire en PDF » : pour chaque dossier, la dernière version nommée de chaque document
+/// .docx, en PDF, dans `dest/<nom du dossier>/`.
+pub fn extract_pdfs(ctx: &egui::Context, folders: Vec<PathBuf>, dest: PathBuf) -> Job {
+    let ctx2 = ctx.clone();
+    spawn(ctx, false, "Extraction en PDF…", move |tx| {
+        let (mut done, mut failed, mut skipped) = (0usize, Vec::new(), Vec::new());
+        for folder in &folders {
+            let name = folder.file_name().map_or_else(
+                || "Dossier".to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let Some(store) = Store::open(folder) else {
+                skipped.push(format!("{name} (pas suivi)"));
+                continue;
+            };
+            let versions = store.versions().unwrap_or_default();
+            let Some(v) = versions.iter().find(|v| v.tag.is_some()) else {
+                skipped.push(format!("{name} (aucune version nommée)"));
+                continue;
+            };
+            let out_dir = dest.join(&name);
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                failed.push(format!("{name} : {e}"));
+                continue;
+            }
+            let docs: Vec<_> = v
+                .files
+                .iter()
+                .filter(|(rel, _)| rel.to_ascii_lowercase().ends_with(".docx"))
+                .collect();
+            // Plusieurs documents à la fois (chacun reste en mémoire le temps de sa mise en page).
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((rel, entry)) = docs.get(i) else {
+                                break;
+                            };
+                            let _ = tx.send(Msg::Progress(format!(
+                                "{name} : {rel} ({}/{})",
+                                i + 1,
+                                docs.len()
+                            )));
+                            ctx2.request_repaint();
+                            let r = store
+                                .rebuild(entry)
+                                .map_err(|e| e.to_string())
+                                .and_then(|b| gitword_render::to_pdf(&b))
+                                .and_then(|pdf| {
+                                    let file = export_name(rel, Some(v), "", "pdf");
+                                    std::fs::write(out_dir.join(file), pdf)
+                                        .map_err(|e| e.to_string())
+                                });
+                            if let Ok(mut all) = results.lock() {
+                                all.push(r.map_err(|e| format!("{rel} : {e}")));
+                            }
+                        }
+                    });
+                }
+            });
+            for r in results.into_inner().unwrap_or_default() {
+                match r {
+                    Ok(()) => done += 1,
+                    Err(e) => failed.push(e),
+                }
+            }
+        }
+        let mut msg = format!("{done} PDF extrait{}", if done > 1 { "s" } else { "" });
+        if !skipped.is_empty() {
+            msg.push_str(&format!(" · ignorés : {}", skipped.join(", ")));
+        }
+        let result = if failed.is_empty() {
+            Ok(msg)
+        } else {
+            Err(format!("{msg} · échecs : {}", failed.join(" ; ")))
+        };
+        let _ = tx.send(Msg::Exported(result));
+    })
+}
+
 /// Remet un document comme dans une sauvegarde, après avoir sauvegardé l'état actuel s'il a changé.
 pub fn restore(
     ctx: &egui::Context,
@@ -445,4 +564,31 @@ pub fn restore(
         })();
         let _ = tx.send(Msg::Restored(result));
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Essai sur un vrai dossier : `GITWORD_ESSAI=/chemin cargo test -p gitword -- --ignored`.
+    #[test]
+    #[ignore]
+    fn extraction_en_pdf() {
+        let Some(dir) = std::env::var_os("GITWORD_ESSAI") else {
+            return;
+        };
+        let dest = std::env::temp_dir().join("gitword-extrait");
+        let _ = std::fs::remove_dir_all(&dest);
+        let ctx = eframe::egui::Context::default();
+        let job = super::extract_pdfs(&ctx, vec![dir.into()], dest.clone());
+        loop {
+            match job.rx.recv().unwrap() {
+                super::Msg::Exported(r) => {
+                    println!("{r:?}");
+                    assert!(r.is_ok());
+                    break;
+                }
+                super::Msg::Progress(p) => println!("{p}"),
+                _ => {}
+            }
+        }
+    }
 }

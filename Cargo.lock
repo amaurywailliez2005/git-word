@@ -1776,6 +1776,7 @@ dependencies = [
  "gitword-render",
  "gitword-store",
  "rfd",
+ "serde_json",
 ]
 
 [[package]]
