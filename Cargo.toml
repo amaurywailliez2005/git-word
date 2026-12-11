@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+
+[workspace.dependencies]
+gitword-core = { path = "crates/gitword-core" }
+gitword-store = { path = "crates/gitword-store" }
+gitword-diff = { path = "crates/gitword-diff" }
+gitword-render = { path = "crates/gitword-render" }
+gitword-update = { path = "crates/gitword-update" }
+eframe = "0.38"
+rfd = "0.18"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
