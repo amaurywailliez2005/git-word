@@ -5,6 +5,7 @@
 mod app;
 mod diffview;
 mod home;
+mod icons;
 mod jobs;
 mod logo;
 mod pageview;

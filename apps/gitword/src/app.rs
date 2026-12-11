@@ -567,7 +567,9 @@ impl App {
             }
         }
 
+        self.rail(ui, &ctx);
         self.top_bar(ui, &ctx);
+        self.status_bar(ui);
         if self.show_home || self.folder.is_none() {
             let busy = self.busy();
             let mut action = None;
@@ -599,98 +601,190 @@ impl App {
                 }
                 None => {}
             }
-            if let Some(job) = &self.job
-                && !job.silent
-            {
-                egui::Panel::bottom("progres").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(&job.progress);
-                    });
-                });
-            }
             self.dialogs(&ctx);
             return;
         }
         if self.folder.is_some() && self.state.is_some() {
             self.left_panel(ui, &ctx);
         }
-        egui::CentralPanel::default().show(ui, |ui| self.central(ui, &ctx));
+        let canvas = egui::Frame::central_panel(ui.style()).fill(if ui.visuals().dark_mode {
+            Color32::from_rgb(0x15, 0x14, 0x13)
+        } else {
+            Color32::from_rgb(0xec, 0xea, 0xe6)
+        });
+        egui::CentralPanel::default()
+            .frame(canvas)
+            .show(ui, |ui| self.central(ui, &ctx));
         self.dialogs(&ctx);
     }
 }
 
 impl App {
-    fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// Barre d'icônes à gauche : navigation et thème.
+    fn rail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::icons::{Icon, rail_button};
+        let frame = egui::Frame::new()
+            .fill(ui.visuals().window_fill)
+            .inner_margin(egui::Margin::symmetric(4, 10))
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
+        egui::Panel::left("rail")
+            .exact_size(78.0)
+            .resizable(false)
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    logo(ui, 34.0);
+                });
+                ui.add_space(10.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let home_on = self.show_home || self.folder.is_none();
+                if rail_button(ui, Icon::Home, "Accueil", ORANGE, home_on)
+                    .on_hover_text("Tous tes dossiers")
+                    .clicked()
+                {
+                    self.show_home = true;
+                }
+                if self.folder.is_some()
+                    && rail_button(
+                        ui,
+                        if self.only.is_some() {
+                            Icon::File
+                        } else {
+                            Icon::Folder
+                        },
+                        if self.only.is_some() {
+                            "Document"
+                        } else {
+                            "Dossier"
+                        },
+                        ORANGE,
+                        !home_on,
+                    )
+                    .on_hover_text("Revenir au document ou au dossier ouvert")
+                    .clicked()
+                {
+                    self.show_home = false;
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let blue = Color32::from_rgb(0x25, 0x63, 0xeb);
+                let violet = Color32::from_rgb(0x7c, 0x3a, 0xed);
+                let r = rail_button(ui, Icon::Folder, "Ouvrir", blue, false)
+                    .on_hover_text("Ouvrir un document Word ou un dossier");
+                let mut pick = 0;
+                egui::Popup::menu(&r).show(|ui| {
+                    if ui.button("Un document Word…").clicked() {
+                        pick = 1;
+                    }
+                    if ui.button("Un dossier entier…").clicked() {
+                        pick = 2;
+                    }
+                });
+                if pick == 1
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Word", &["docx"])
+                        .pick_file()
+                {
+                    self.open_document(ctx, path);
+                }
+                if pick == 2
+                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.open_folder(ctx, path);
+                }
+                let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
+                if tracked
+                    && !self.busy()
+                    && rail_button(ui, Icon::Tag, "Version", violet, self.tag_dialog.is_some())
+                        .on_hover_text("Créer une version (ex. 2.0)")
+                        .clicked()
+                {
+                    self.tag_dialog = Some(TagDialog {
+                        text: next_tag(self.versions()),
+                    });
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    let (icon, label) = if self.light {
+                        (Icon::Moon, "Sombre")
+                    } else {
+                        (Icon::Sun, "Clair")
+                    };
+                    let amber = Color32::from_rgb(0xd9, 0x77, 0x06);
+                    if rail_button(ui, icon, label, amber, false)
+                        .on_hover_text("Changer de thème")
+                        .clicked()
+                    {
+                        self.light = !self.light;
+                        ctx.set_theme(if self.light {
+                            egui::Theme::Light
+                        } else {
+                            egui::Theme::Dark
+                        });
+                        if let Some(d) = crate::home::config_dir() {
+                            let _ = std::fs::create_dir_all(&d);
+                            let _ = std::fs::write(
+                                d.join("theme.txt"),
+                                if self.light { "clair" } else { "sombre" },
+                            );
+                        }
+                    }
+                });
+            });
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let bar = egui::Frame::new()
             .fill(ui.visuals().window_fill)
             .inner_margin(egui::Margin::symmetric(14, 0))
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
         egui::Panel::top("barre")
-            .exact_size(56.0)
+            .exact_size(52.0)
             .frame(bar)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    logo(ui, 34.0);
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(crate::theme::strong("Git", 18.0));
-                    ui.label(crate::theme::strong("Word", 18.0).color(ORANGE));
+                    ui.label(crate::theme::strong("Git", 17.0));
+                    ui.label(crate::theme::strong("Word", 17.0).color(ORANGE));
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add_space(16.0);
-                    if self.folder.is_some()
-                        && ui
-                            .selectable_label(self.show_home, "Accueil")
-                            .on_hover_text("Tous tes dossiers")
-                            .clicked()
-                    {
-                        self.show_home = !self.show_home;
-                    }
-                    if self.folder.is_some() && self.show_home {
-                        ui.label(RichText::new("·").weak());
-                    }
-                    if ui
-                        .button("Ouvrir un document…")
-                        .on_hover_text("Suivre un seul fichier Word, sans tout le dossier.")
-                        .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Word", &["docx"])
-                            .pick_file()
-                    {
-                        self.open_document(ctx, path);
-                    }
-                    if ui.button("Ouvrir un dossier…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.open_folder(ctx, path);
-                    }
+                    ui.add_space(14.0);
                     if let Some(folder) = &self.folder {
-                        ui.label(RichText::new(folder.display().to_string()).weak());
+                        // Pastille du dossier (ou du document) ouvert.
+                        let (icon, name) = match &self.only {
+                            Some(o) => (crate::icons::Icon::File, o.clone()),
+                            None => (
+                                crate::icons::Icon::Folder,
+                                folder
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| folder.display().to_string()),
+                            ),
+                        };
+                        egui::Frame::new()
+                            .fill(ORANGE.gamma_multiply(0.10))
+                            .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6)))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    crate::icons::paint(
+                                        ui.painter(),
+                                        r.center(),
+                                        icon,
+                                        ORANGE,
+                                        Color32::TRANSPARENT,
+                                    );
+                                    ui.label(crate::theme::strong(name, 15.0).color(ORANGE_DARK));
+                                });
+                            })
+                            .response
+                            .on_hover_text(folder.display().to_string());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let icon = if self.light { "Sombre" } else { "Clair" };
-                        if ui
-                            .button(icon)
-                            .on_hover_text(if self.light {
-                                "Mode sombre"
-                            } else {
-                                "Mode clair"
-                            })
-                            .clicked()
-                        {
-                            self.light = !self.light;
-                            ctx.set_theme(if self.light {
-                                egui::Theme::Light
-                            } else {
-                                egui::Theme::Dark
-                            });
-                            if let Some(d) = crate::home::config_dir() {
-                                let _ = std::fs::create_dir_all(&d);
-                                let _ = std::fs::write(
-                                    d.join("theme.txt"),
-                                    if self.light { "clair" } else { "sombre" },
-                                );
-                            }
-                        }
                         if self.updating.is_some() {
                             ui.spinner();
                             ui.label("Installation de la mise à jour…");
@@ -698,10 +792,10 @@ impl App {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(format!(
-                                            "Mise à jour {} disponible",
-                                            u.version
-                                        ))
+                                        crate::theme::strong(
+                                            format!("Mise à jour {} disponible", u.version),
+                                            14.0,
+                                        )
                                         .color(Color32::WHITE),
                                     )
                                     .fill(ORANGE),
@@ -710,29 +804,63 @@ impl App {
                         {
                             self.update_dialog = true;
                         }
-                        let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
-                        if tracked
-                            && ui
-                                .add_enabled(
-                                    !self.busy(),
-                                    egui::Button::new("Créer une version (ex. 2.0)…"),
-                                )
-                                .clicked()
-                        {
-                            self.tag_dialog = Some(TagDialog {
-                                text: next_tag(self.versions()),
-                            });
-                        }
-                        if let Some((text, ok)) = &self.notice {
-                            ui.label(RichText::new(text).color(if *ok {
-                                Color32::from_rgb(0x16, 0xa3, 0x4a)
-                            } else {
-                                Color32::from_rgb(0xdc, 0x26, 0x26)
-                            }));
-                        }
                     });
                 });
             });
+    }
+
+    /// Barre d'état en bas : état des documents, tâche en cours, messages.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new()
+            .fill(ui.visuals().window_fill)
+            .inner_margin(egui::Margin::symmetric(14, 5))
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
+        let green = Color32::from_rgb(0x16, 0xa3, 0x4a);
+        let red = Color32::from_rgb(0xdc, 0x26, 0x26);
+        egui::Panel::bottom("etat").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                if let Some(job) = &self.job
+                    && !job.silent
+                {
+                    ui.spinner();
+                    ui.label(&job.progress);
+                } else if let Some(state) = &self.state
+                    && !self.show_home
+                {
+                    let n = state.changes();
+                    if !state.tracked {
+                        ui.label(RichText::new("Pas encore suivi").color(ORANGE_DARK));
+                    } else if n == 0 {
+                        ui.label(RichText::new("✔ Tout est sauvegardé").color(green));
+                    } else {
+                        ui.label(
+                            RichText::new(format!("● {n} document(s) modifié(s)"))
+                                .color(ORANGE_DARK),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("{} sauvegarde(s)", state.versions.len())).weak(),
+                    );
+                    ui.label(
+                        RichText::new(if self.watcher.is_some() {
+                            "Suit les changements de Word"
+                        } else {
+                            "Vérifie toutes les 5 s"
+                        })
+                        .weak(),
+                    );
+                }
+                if let Some((text, ok)) = &self.notice {
+                    ui.label(RichText::new(text).color(if *ok { green } else { red }));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Git Word {}", env!("CARGO_PKG_VERSION"))).weak(),
+                    );
+                });
+            });
+        });
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -809,12 +937,6 @@ impl App {
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     );
-                    ui.label(if changes == 0 {
-                        RichText::new("Tout est sauvegardé.").weak()
-                    } else {
-                        RichText::new(format!("{changes} document(s) modifié(s) depuis la dernière sauvegarde"))
-                            .color(ORANGE_DARK)
-                    });
                     let enabled = changes > 0 && !self.busy();
                     let button = egui::Button::new(crate::theme::strong("Sauvegarder cette version", 14.0).color(Color32::WHITE))
                         .fill(ORANGE)
@@ -1098,32 +1220,34 @@ impl App {
         let mut status_request: Option<Option<DocStatus>> = None;
         let mut export_request: Option<(jobs::ExportKind, Side, bool)> = None;
 
-        // En-tête : nom, état, actions.
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(rel.as_str());
+        // En-tête : nom et état, puis une seule action visible et un menu pour le reste.
+        ui.horizontal(|ui| {
+            let short = rel.rsplit('/').next().unwrap_or(&rel);
+            ui.heading(short).on_hover_text(rel.as_str());
             if let Some((t, c)) = status_badge(status) {
                 badge(ui, t, c);
+            }
+            if let Some(d) = doc_status {
+                badge(ui, d.label(), crate::theme::doc_status_color(d));
             }
             if open_in_word {
                 badge(ui, "Ouvert dans Word", ORANGE_DARK);
             }
-            if status != Status::Deleted {
-                if ui.button("Ouvrir dans Word").clicked() {
-                    let r = open_with_default_app(&path);
-                    self.notice = Some(match r {
-                        Ok(()) => ("Ouverture dans Word…".into(), true),
-                        Err(e) => (format!("Impossible d'ouvrir : {e}"), false),
-                    });
-                }
-                if ui.button("Afficher dans le dossier").clicked() {
-                    let _ = reveal_in_folder(&path);
-                }
+            if status == Status::Deleted {
+                return;
             }
-            if tracked && status != Status::Deleted && !self.busy() {
-                let current = doc_status;
-                egui::ComboBox::from_id_salt("statut")
-                    .selected_text(current.map_or("Sans statut", |s| s.label()))
-                    .show_ui(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can = !open_in_word;
+                let busy = self.busy();
+                ui.menu_button(RichText::new("•••").strong(), |ui| {
+                    if ui.button("Afficher dans le dossier").clicked() {
+                        let _ = reveal_in_folder(&path);
+                    }
+                    if !tracked || busy {
+                        return;
+                    }
+                    ui.menu_button("Statut", |ui| {
+                        let current = doc_status;
                         let mut pick = current;
                         ui.selectable_value(&mut pick, None, "Sans statut");
                         for st in DocStatus::ALL {
@@ -1133,51 +1257,56 @@ impl App {
                             status_request = Some(pick);
                         }
                     });
-                let can = !open_in_word;
-                let r = ui
-                    .add_enabled(can, egui::Button::new("Renommer…"))
-                    .on_disabled_hover_text("Ferme d'abord ce document dans Word.");
-                if r.clicked() {
-                    let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-                    self.rename_dialog = Some(RenameDialog {
-                        rel: rel.clone(),
-                        text: name,
+                    let side = self.right.unwrap_or(Side::Now);
+                    let review = self.pages.review_laid(&rel);
+                    ui.menu_button("Exporter", |ui| {
+                        ui.label(
+                            RichText::new(format!("Version de droite : {}", self.version_label(side)))
+                                .small()
+                                .weak(),
+                        );
+                        if ui.button("En Word (.docx)").clicked() {
+                            export_request = Some((jobs::ExportKind::Word, side, false));
+                        }
+                        if ui.button("En PDF").clicked() {
+                            export_request = Some((jobs::ExportKind::Pdf, side, false));
+                        }
+                        let r = ui
+                            .add_enabled(
+                                review.is_some(),
+                                egui::Button::new("PDF de relecture (changements en vert)"),
+                            )
+                            .on_disabled_hover_text("Ouvre d'abord la comparaison en mode « Pages ».");
+                        if r.clicked() {
+                            export_request = Some((jobs::ExportKind::Pdf, side, true));
+                        }
                     });
-                }
-                let r = ui
-                    .add_enabled(can, egui::Button::new("Corbeille"))
-                    .on_hover_text("Retire le document du dossier. Il reste dans l'historique et peut revenir.")
-                    .on_disabled_hover_text("Ferme d'abord ce document dans Word.");
-                if r.clicked() {
-                    self.trash_dialog = Some(rel.clone());
-                }
-            }
-            if tracked && !self.busy() {
-                let side = self.right.unwrap_or(Side::Now);
-                let review = self.pages.review_laid(&rel);
-                ui.menu_button("Exporter…", |ui| {
-                    ui.label(
-                        RichText::new(format!("Version de droite : {}", self.version_label(side)))
-                            .small()
-                            .weak(),
-                    );
-                    if ui.button("En Word (.docx)").clicked() {
-                        export_request = Some((jobs::ExportKind::Word, side, false));
-                    }
-                    if ui.button("En PDF").clicked() {
-                        export_request = Some((jobs::ExportKind::Pdf, side, false));
+                    ui.separator();
+                    let r = ui
+                        .add_enabled(can, egui::Button::new("Renommer…"))
+                        .on_disabled_hover_text("Ferme d'abord ce document dans Word.");
+                    if r.clicked() {
+                        self.rename_dialog = Some(RenameDialog {
+                            rel: rel.clone(),
+                            text: short.to_string(),
+                        });
                     }
                     let r = ui
-                        .add_enabled(
-                            review.is_some(),
-                            egui::Button::new("PDF de relecture (changements en vert)"),
-                        )
-                        .on_disabled_hover_text("Ouvre d'abord la comparaison en mode « Pages ».");
+                        .add_enabled(can, egui::Button::new("Mettre à la corbeille"))
+                        .on_hover_text("Retire le document du dossier. Il reste dans l'historique et peut revenir.")
+                        .on_disabled_hover_text("Ferme d'abord ce document dans Word.");
                     if r.clicked() {
-                        export_request = Some((jobs::ExportKind::Pdf, side, true));
+                        self.trash_dialog = Some(rel.clone());
                     }
                 });
-            }
+                if ui.button("Ouvrir dans Word").clicked() {
+                    let r = open_with_default_app(&path);
+                    self.notice = Some(match r {
+                        Ok(()) => ("Ouverture dans Word…".into(), true),
+                        Err(e) => (format!("Impossible d'ouvrir : {e}"), false),
+                    });
+                }
+            });
         });
 
         if open_in_word {

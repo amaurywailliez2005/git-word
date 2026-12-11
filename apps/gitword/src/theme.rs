@@ -171,12 +171,13 @@ pub fn install(ctx: &eframe::egui::Context) {
         let w = &mut v.widgets;
         w.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xe4, 0xe1, 0xdc));
         w.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x29, 0x25, 0x24));
-        w.inactive.weak_bg_fill = Color32::from_rgb(0xec, 0xe9, 0xe5);
+        w.inactive.weak_bg_fill = Color32::WHITE;
+        w.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xdd, 0xd9, 0xd3));
         w.inactive.bg_fill = Color32::from_rgb(0xe4, 0xe1, 0xdc);
         w.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x29, 0x25, 0x24));
         w.hovered.weak_bg_fill = Color32::from_rgb(0xe2, 0xde, 0xd9);
         w.hovered.bg_fill = Color32::from_rgb(0xe2, 0xde, 0xd9);
-        w.hovered.bg_stroke = Stroke::NONE;
+        w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xd0, 0xcb, 0xc4));
         w.active.weak_bg_fill = Color32::from_rgb(0xd6, 0xd1, 0xcb);
         w.active.bg_stroke = Stroke::NONE;
         w.open.weak_bg_fill = Color32::from_rgb(0xe2, 0xde, 0xd9);
