@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -19,6 +19,7 @@ gitword-core = { path = "crates/gitword-core" }
 gitword-store = { path = "crates/gitword-store" }
 gitword-diff = { path = "crates/gitword-diff" }
 gitword-render = { path = "crates/gitword-render" }
+gitword-update = { path = "crates/gitword-update" }
 eframe = "0.38"
 rfd = "0.18"
 zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -1,0 +1,90 @@
+# Publie une version de Git Word : installateurs Windows, Mac et Linux, et mises à jour
+# automatiques (Velopack). Se lance quand on pousse une étiquette, par exemple :
+#   git tag v0.2.0 && git push origin v0.2.0
+name: Publier une version
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Numéro de version (ex. 0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publier:
+    strategy:
+      # Un système après l'autre : ils ajoutent leurs fichiers à la même publication.
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            exe: gitword.exe
+            icon: assets/icon.ico
+          - os: macos-latest
+            exe: gitword
+            icon: assets/icon.icns
+          - os: ubuntu-latest
+            exe: gitword
+            icon: assets/icon.png
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Dépendances Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev
+
+      - name: Numéro de version
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then V="${{ github.event.inputs.version }}"; else V="${GITHUB_REF_NAME#v}"; fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+
+      - name: Compilation
+        run: cargo build --release -p gitword
+
+      - name: Fichiers à installer
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.exe }}" dist/
+
+      - name: Outil Velopack (vpk)
+        run: dotnet tool install -g vpk
+
+      - name: Versions précédentes (pour des mises à jour plus légères)
+        shell: bash
+        continue-on-error: true
+        run: vpk download github -o Releases --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Installateur et paquet de mise à jour
+        shell: bash
+        run: >
+          vpk pack
+          -o Releases
+          --packId GitWord
+          --packVersion "$VERSION"
+          --packDir dist
+          --mainExe "${{ matrix.exe }}"
+          --packTitle "Git Word"
+          --packAuthors "Git Word"
+          --icon "${{ matrix.icon }}"
+
+      - name: Publication sur GitHub
+        shell: bash
+        run: >
+          vpk upload github
+          -o Releases
+          --repoUrl "https://github.com/${{ github.repository }}"
+          --token "${{ secrets.GITHUB_TOKEN }}"
+          --publish
+          --merge
+          --releaseName "Git Word $VERSION"
+          --tag "v$VERSION"

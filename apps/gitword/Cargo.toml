@@ -10,7 +10,13 @@ gitword-core = { workspace = true }
 gitword-store = { workspace = true }
 gitword-diff = { workspace = true }
 gitword-render = { workspace = true }
+gitword-update = { workspace = true }
+image = { workspace = true }
 eframe = { workspace = true }
 rfd = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
+
+# Icône de l'exécutable Windows.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

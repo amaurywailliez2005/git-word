@@ -73,6 +73,11 @@ pub struct App {
     close_dialog: bool,
     allow_close: bool,
     quit_after_save: bool,
+    /// Vérification des mises à jour (en arrière-plan, au démarrage).
+    update_rx: Option<std::sync::mpsc::Receiver<Result<gitword_update::Check, String>>>,
+    update: Option<gitword_update::Update>,
+    update_dialog: bool,
+    updating: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl App {
@@ -399,6 +404,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
+            // Une seule fois au démarrage : vérifier les mises à jour.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let c = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(gitword_update::check());
+                c.request_repaint();
+            });
+            self.update_rx = Some(rx);
             ctx.set_theme(if self.light {
                 egui::Theme::Light
             } else {
@@ -421,6 +434,20 @@ impl eframe::App for App {
             self.open_folder(&ctx, path);
         }
         self.poll(&ctx);
+        if let Some(rx) = &self.update_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.update_rx = None;
+            if let Ok(gitword_update::Check::Available(u)) = r {
+                self.update = Some(u);
+            }
+        }
+        if let Some(rx) = &self.updating
+            && let Ok(err) = rx.try_recv()
+        {
+            self.updating = None;
+            self.notice = Some((format!("Mise à jour impossible : {err}"), false));
+        }
 
         // Vérification silencieuse régulière : on voit les changements faits dans Word.
         if self.job.is_none()
@@ -536,6 +563,22 @@ impl App {
                                 if self.light { "clair" } else { "sombre" },
                             );
                         }
+                    }
+                    if self.updating.is_some() {
+                        ui.spinner();
+                        ui.label("Installation de la mise à jour…");
+                    } else if let Some(u) = &self.update
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Mise à jour {} disponible", u.version))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ORANGE),
+                            )
+                            .clicked()
+                    {
+                        self.update_dialog = true;
                     }
                     let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
                     if tracked
@@ -1183,6 +1226,54 @@ impl App {
             }
             if close {
                 self.tag_dialog = None;
+            }
+        }
+
+        if self.update_dialog {
+            let mut close = false;
+            let changes = self.state.as_ref().map_or(0, |s| s.changes());
+            egui::Window::new("Mettre à jour Git Word")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    if let Some(u) = &self.update {
+                        ui.label(format!("La version {} est prête.", u.version));
+                        if !u.notes.trim().is_empty() {
+                            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                                ui.label(u.notes.trim());
+                            });
+                        }
+                    }
+                    ui.label("Git Word va se fermer, s'installer et se relancer.");
+                    if changes > 0 {
+                        ui.colored_label(
+                            ORANGE_DARK,
+                            format!("{changes} document(s) ont des changements non sauvegardés : ils restent dans le dossier, rien n'est perdu."),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Plus tard").clicked() {
+                            close = true;
+                        }
+                        if ui.button(RichText::new("Installer et redémarrer").strong()).clicked() {
+                            if let Some(u) = self.update.take() {
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                let c = ctx.clone();
+                                std::thread::spawn(move || {
+                                    if let Err(e) = gitword_update::install_and_restart(&u) {
+                                        let _ = tx.send(e);
+                                        c.request_repaint();
+                                    }
+                                });
+                                self.updating = Some(rx);
+                            }
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.update_dialog = false;
             }
         }
 
