@@ -2,7 +2,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,8 @@ const CREAM: Color32 = Color32::from_rgb(0xff, 0xf4, 0xec);
 /// Intervalle entre deux vérifications silencieuses du dossier (fichiers ajoutés, Word ouvert…).
 const REFRESH_EVERY: Duration = Duration::from_secs(3);
 
-fn main() -> eframe::Result {
+fn main() {
+    install_crash_report();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Git Word")
@@ -25,7 +27,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Git Word",
         options,
         Box::new(|_cc| {
@@ -36,8 +38,100 @@ fn main() -> eframe::Result {
                 ..Default::default()
             }))
         }),
-    )
+    );
+    if let Err(e) = result {
+        show_error(&format!(
+            "Git Word n'a pas pu ouvrir sa fenêtre.\n\n{e}\n\nUn rapport a été écrit dans {}",
+            crash_log_path().display()
+        ));
+        let _ = std::fs::write(crash_log_path(), format!("Erreur au démarrage : {e}\n"));
+    }
 }
+
+fn crash_log_path() -> PathBuf {
+    std::env::temp_dir().join("gitword-erreur.txt")
+}
+
+fn show_error(text: &str) {
+    rfd::MessageDialog::new()
+        .set_title("Git Word")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(text)
+        .show();
+}
+
+/// Sous Windows, l'appli n'a pas de console : sans ceci, une erreur ferait disparaître
+/// la fenêtre sans aucun message.
+fn install_crash_report() {
+    std::panic::set_hook(Box::new(|info| {
+        let text = format!("Git Word s'est arrêté : {info}");
+        let _ = std::fs::write(crash_log_path(), &text);
+        show_error(&format!(
+            "{text}\n\nUn rapport a été écrit dans {}",
+            crash_log_path().display()
+        ));
+    }));
+}
+
+/// Ouvre un fichier avec l'application par défaut (Word pour un .docx).
+fn open_with_default_app(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    hide_console(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
+/// Montre le fichier dans l'Explorateur, le Finder ou le gestionnaire de fichiers.
+fn reveal_in_folder(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("explorer");
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path);
+        c.arg(arg);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(path));
+        c
+    };
+    hide_console(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
+#[cfg(target_os = "windows")]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide_console(_cmd: &mut Command) {}
 
 /// Messages envoyés par le parcours en arrière-plan.
 enum ScanMsg {
@@ -61,6 +155,10 @@ struct App {
     last_scan: Option<Instant>,
     /// Dossier à ouvrir au démarrage.
     pending: Option<PathBuf>,
+    /// Document sélectionné (chemin relatif).
+    selected: Option<String>,
+    /// Dernière action, affichée sous les boutons.
+    notice: Option<String>,
 }
 
 impl App {
@@ -112,6 +210,76 @@ impl App {
     }
 }
 
+impl App {
+    /// Panneau de droite : le document sélectionné et ce qu'on peut en faire.
+    fn details_panel(&mut self, ui: &mut egui::Ui) {
+        let (Some(folder), Some(scan), Some(rel)) = (&self.folder, &self.scan, &self.selected)
+        else {
+            return;
+        };
+        let Some(file) = scan.files.iter().find(|f| &f.relative == rel) else {
+            return;
+        };
+        let path = folder.join(&file.relative);
+        let mut notice = None;
+        egui::Panel::right("details")
+            .default_size(320.0)
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.heading(file.relative.rsplit('/').next().unwrap_or(&file.relative));
+                ui.add_space(6.0);
+                ui.label(format!("Taille : {:.1} Mo", file.size as f64 / 1_000_000.0));
+                if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified())
+                    && let Ok(age) = modified.elapsed()
+                {
+                    ui.label(format!("Modifié il y a {}", human_age(age)));
+                }
+                if file.open_in_word {
+                    ui.colored_label(ORANGE_DARK, "Ouvert dans Word en ce moment");
+                }
+                ui.add_space(12.0);
+                if ui.button("Ouvrir dans Word").clicked() {
+                    notice = Some(match open_with_default_app(&path) {
+                        Ok(()) => "Ouverture dans Word…".to_string(),
+                        Err(e) => format!("Impossible d'ouvrir : {e}"),
+                    });
+                }
+                if ui.button("Afficher dans le dossier").clicked() {
+                    notice = Some(match reveal_in_folder(&path) {
+                        Ok(()) => "Dossier ouvert.".to_string(),
+                        Err(e) => format!("Impossible d'ouvrir le dossier : {e}"),
+                    });
+                }
+                if let Some(n) = notice.as_ref().or(self.notice.as_ref()) {
+                    ui.add_space(6.0);
+                    ui.label(n);
+                }
+                ui.add_space(16.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(
+                        "Bientôt ici : l'historique des versions et la comparaison \
+                     côte à côte avec la version précédente.",
+                    )
+                    .weak(),
+                );
+            });
+        if notice.is_some() {
+            self.notice = notice;
+        }
+    }
+}
+
+fn human_age(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => "quelques secondes".into(),
+        60..=3599 => format!("{} min", s / 60),
+        3600..=86_399 => format!("{} h", s / 3600),
+        _ => format!("{} jour(s)", s / 86_400),
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -157,6 +325,8 @@ impl eframe::App for App {
             });
         });
 
+        self.details_panel(ui);
+
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(job) = &self.job
                 && (!job.silent || self.scan.is_none())
@@ -187,7 +357,11 @@ impl eframe::App for App {
                     scan.skipped
                 ));
             }
+            ui.label("Clique sur un document pour le sélectionner, double-clique pour l'ouvrir dans Word.");
             ui.add_space(8.0);
+            let selected = self.selected.clone();
+            let mut clicked = None;
+            let mut double = None;
             // Seules les lignes visibles sont dessinées : fluide même avec des milliers de fichiers.
             let row_h = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(
@@ -198,7 +372,21 @@ impl eframe::App for App {
                     for f in &scan.files[range] {
                         ui.horizontal(|ui| {
                             ui.set_min_height(row_h - 2.0);
-                            cell(ui, 520.0, row_h, egui::Label::new(&f.relative).truncate());
+                            let is_sel = selected.as_deref() == Some(f.relative.as_str());
+                            // Le texte à gauche, l'espace libre à droite.
+                            let r = ui.add(
+                                egui::Button::selectable(is_sel, f.relative.as_str())
+                                    .right_text("")
+                                    .truncate()
+                                    .frame_when_inactive(false)
+                                    .min_size(Vec2::new(520.0, row_h - 2.0)),
+                            );
+                            if r.clicked() {
+                                clicked = Some(f.relative.clone());
+                            }
+                            if r.double_clicked() {
+                                double = Some(f.relative.clone());
+                            }
                             cell(
                                 ui,
                                 90.0,
@@ -212,6 +400,16 @@ impl eframe::App for App {
                     }
                 },
             );
+            if let Some(rel) = clicked {
+                self.selected = Some(rel);
+                self.notice = None;
+            }
+            if let (Some(rel), Some(folder)) = (double, &self.folder) {
+                self.notice = Some(match open_with_default_app(&folder.join(&rel)) {
+                    Ok(()) => format!("Ouverture de {rel} dans Word…"),
+                    Err(e) => format!("Impossible d'ouvrir {rel} : {e}"),
+                });
+            }
         });
     }
 }
