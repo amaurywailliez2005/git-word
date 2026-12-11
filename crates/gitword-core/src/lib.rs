@@ -1,6 +1,6 @@
 //! Cœur de Git Word : dossiers suivis et documents Word qu'ils contiennent.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Nom du dossier caché qui contient l'historique d'un dossier suivi.
 pub const STORE_DIR: &str = ".gitword";
@@ -11,6 +11,16 @@ pub struct WordFile {
     /// Chemin relatif au dossier suivi, avec `/` comme séparateur.
     pub relative: String,
     pub size: u64,
+    /// Vrai si Word a ce document ouvert (fichier `~$…` présent à côté).
+    pub open_in_word: bool,
+}
+
+/// Résultat d'un parcours de dossier.
+#[derive(Debug, Default, Clone)]
+pub struct Scan {
+    pub files: Vec<WordFile>,
+    /// Sous-dossiers ou fichiers illisibles, ignorés sans arrêter le parcours.
+    pub skipped: usize,
 }
 
 /// Vrai pour un fichier Word que Git Word doit suivre (.docx ou .doc),
@@ -23,40 +33,100 @@ pub fn is_word_file(name: &str) -> bool {
     lower.ends_with(".docx") || lower.ends_with(".doc")
 }
 
-/// Le fichier verrou que Word crée à côté d'un document ouvert.
-pub fn word_lock_path(doc: &Path) -> Option<PathBuf> {
-    let name = doc.file_name()?.to_str()?;
-    // Word remplace les deux premiers caractères du nom par `~$`.
-    let tail: String = name.chars().skip(2).collect();
-    Some(doc.with_file_name(format!("~${tail}")))
+/// Vrai si `lock_tail` (le nom d'un fichier `~$…` sans son préfixe) est le verrou de `doc_name`.
+///
+/// Word nomme le verrou `~$` + le nom du document, dont il retire au plus les deux
+/// premiers caractères selon la longueur du nom.
+pub fn is_lock_of(lock_tail: &str, doc_name: &str) -> bool {
+    !lock_tail.is_empty()
+        && doc_name.ends_with(lock_tail)
+        && doc_name.chars().count() - lock_tail.chars().count() <= 2
 }
 
 /// Vrai si le document est actuellement ouvert dans Word.
 pub fn is_open_in_word(doc: &Path) -> bool {
-    word_lock_path(doc).is_some_and(|p| p.exists())
+    let (Some(dir), Some(name)) = (doc.parent(), doc.file_name().and_then(|n| n.to_str())) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("~$"))
+            .is_some_and(|tail| is_lock_of(tail, name))
+    })
 }
 
-/// Liste les documents Word d'un dossier, sous-dossiers compris,
-/// en ignorant `.gitword` et les dossiers cachés.
-pub fn scan_word_files(root: &Path) -> std::io::Result<Vec<WordFile>> {
-    let mut out = Vec::new();
-    walk(root, root, &mut out)?;
-    out.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok(out)
-}
-
-fn walk(root: &Path, dir: &Path, out: &mut Vec<WordFile>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            if !name.starts_with('.') {
-                walk(root, &entry.path(), out)?;
+/// Clé de tri « naturel » : `Doc_2` avant `Doc_10`, sans tenir compte de la casse.
+pub fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
+    let mut key = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            let mut n: u64 = 0;
+            while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                n = n.saturating_mul(10).saturating_add(d as u64 - '0' as u64);
+                chars.next();
             }
-        } else if ty.is_file() && is_word_file(name) {
-            let path = entry.path();
+            key.push((0, n, String::new()));
+        } else {
+            let mut t = String::new();
+            while let Some(&d) = chars.peek().filter(|d| !d.is_ascii_digit()) {
+                t.extend(d.to_lowercase());
+                chars.next();
+            }
+            key.push((1, 0, t));
+        }
+    }
+    key
+}
+
+/// Liste les documents Word d'un dossier, sous-dossiers compris, sans lire leur contenu.
+///
+/// Ignore `.gitword`, les dossiers cachés et les liens. Un élément illisible
+/// (droits, fichier en cours de synchronisation…) est compté dans `skipped` au lieu
+/// d'arrêter le parcours. `progress` reçoit le nombre de documents trouvés au fil de l'eau.
+pub fn scan_word_files(root: &Path, progress: &mut dyn FnMut(usize)) -> std::io::Result<Scan> {
+    // Le dossier lui-même doit être lisible ; le reste est best-effort.
+    std::fs::read_dir(root)?;
+    let mut scan = Scan::default();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            scan.skipped += 1;
+            continue;
+        };
+        // Noms présents dans ce dossier, pour repérer les verrous `~$` sans accès disque en plus.
+        let mut locks = Vec::new();
+        let mut docs = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                scan.skipped += 1;
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Ok(ty) = entry.file_type() else {
+                scan.skipped += 1;
+                continue;
+            };
+            if ty.is_dir() {
+                if !name.starts_with('.') {
+                    stack.push(entry.path());
+                }
+            } else if ty.is_file() {
+                if let Some(tail) = name.strip_prefix("~$") {
+                    locks.push(tail.to_string());
+                } else if is_word_file(name) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    docs.push((entry.path(), name.to_string(), size));
+                }
+            }
+        }
+        for (path, name, size) in docs {
+            let open_in_word = locks.iter().any(|t| is_lock_of(t, &name));
             let relative = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -64,13 +134,16 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<WordFile>) -> std::io::Result<()>
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            out.push(WordFile {
+            scan.files.push(WordFile {
                 relative,
-                size: entry.metadata()?.len(),
+                size,
+                open_in_word,
             });
         }
+        progress(scan.files.len());
     }
-    Ok(())
+    scan.files.sort_by_key(|f| natural_key(&f.relative));
+    Ok(scan)
 }
 
 #[cfg(test)]
@@ -86,9 +159,19 @@ mod tests {
     }
 
     #[test]
+    fn tri_naturel() {
+        let mut v = vec!["Doc_10.docx", "doc_2.docx", "Doc_1.docx"];
+        v.sort_by_key(|s| natural_key(s));
+        assert_eq!(v, ["Doc_1.docx", "doc_2.docx", "Doc_10.docx"]);
+    }
+
+    #[test]
     fn verrou_word() {
-        let p = word_lock_path(Path::new("/d/Rapport.docx")).unwrap();
-        assert_eq!(p, Path::new("/d/~$pport.docx"));
+        assert!(is_lock_of("pport.docx", "Rapport.docx"));
+        assert!(is_lock_of("A.docx", "A.docx"));
+        assert!(is_lock_of("apport.docx", "Rapport.docx"));
+        assert!(!is_lock_of("docx", "Rapport.docx"));
+        assert!(!is_lock_of("pport.docx", "Autre.docx"));
     }
 
     #[test]
@@ -106,12 +189,12 @@ mod tests {
         ] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
-        let names: Vec<_> = scan_word_files(&dir)
-            .unwrap()
-            .into_iter()
-            .map(|f| f.relative)
-            .collect();
+        let scan = scan_word_files(&dir, &mut |_| {}).unwrap();
+        let names: Vec<_> = scan.files.iter().map(|f| f.relative.clone()).collect();
         assert_eq!(names, ["A.docx", "Annexes/B.doc"]);
+        // `~$A.docx` existe : A.docx est vu comme ouvert dans Word.
+        assert!(scan.files[0].open_in_word);
+        assert!(!scan.files[1].open_in_word);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
