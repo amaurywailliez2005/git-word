@@ -5742,7 +5742,6 @@ dependencies = [
 [[package]]
 name = "wordcraft-layout"
 version = "0.21.0"
-source = "git+https://github.com/storytold/wordcraft?rev=286aa144262585486645b852ae64dd36ece6478b#286aa144262585486645b852ae64dd36ece6478b"
 dependencies = [
  "craft-metafile",
  "craft-proof",

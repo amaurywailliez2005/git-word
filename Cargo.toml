@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor"]
 resolver = "3"
 members = ["crates/*", "apps/*"]
 
@@ -42,3 +43,8 @@ panic = "abort"
 # Le PDF de WordCraft a besoin de sa version de krilla (comme dans le dépôt WordCraft).
 [patch.crates-io]
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320" }
+
+# Mise en page de WordCraft corrigée (voir vendor/wordcraft/CORRECTIONS.md) : remplace la
+# brique d'origine, les autres briques restent celles de storytold/wordcraft.
+[patch."https://github.com/storytold/wordcraft"]
+wordcraft-layout = { path = "vendor/wordcraft/crates/layout" }
