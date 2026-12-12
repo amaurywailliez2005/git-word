@@ -439,13 +439,6 @@ impl PageView {
             let c = if side == 0 { RED } else { GREEN };
             painter.rect_stroke(r, 2.0, Stroke::new(2.0, c), StrokeKind::Outside);
         }
-        painter.text(
-            r.right_bottom() + Vec2::new(-6.0, -6.0),
-            egui::Align2::RIGHT_BOTTOM,
-            format!("{}", i + 1),
-            egui::FontId::proportional(11.0),
-            Color32::from_gray(150),
-        );
     }
 }
 
