@@ -23,7 +23,7 @@ gitword-update = { path = "crates/gitword-update" }
 eframe = "0.38"
 rfd = "0.18"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["tiff", "png"] }
+image = { version = "0.25", default-features = false, features = ["tiff", "png", "jpeg"] }
 sha2 = "0.11"
 flate2 = "1"
 quick-xml = "0.42"

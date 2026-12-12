@@ -269,6 +269,8 @@ fn xml_of(docx: &[u8]) -> Result<Vec<u8>, String> {
 /// Fond des paragraphes retirés ou modifiés (à gauche) et ajoutés ou modifiés (à droite).
 pub const REMOVED_FILL: [u8; 3] = [0xFF, 0xD2, 0xD2];
 pub const ADDED_FILL: [u8; 3] = [0xC8, 0xF0, 0xD0];
+/// Cadre des images retirées (rouge) et ajoutées (vert).
+const IMAGE_FRAME: [[u8; 3]; 2] = [[0xDC, 0x26, 0x26], [0x16, 0xA3, 0x4A]];
 
 fn hex(c: [u8; 3]) -> String {
     format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2])
@@ -284,6 +286,64 @@ pub struct PagesResult {
     pub rel: String,
     pub left: PagesSide,
     pub right: PagesSide,
+    /// Rangées affichées : la page de gauche et celle de droite mises en face
+    /// (`None` quand la page n'existe que d'un côté).
+    pub rows: Vec<(Option<usize>, Option<usize>)>,
+}
+
+/// Met en face les pages qui se correspondent, d'après les paragraphes qu'elles partagent.
+/// Une page ajoutée ou retirée reste seule sur sa rangée, au lieu de décaler toute la suite.
+pub fn align_pages(a: &[Vec<u64>], b: &[Vec<u64>]) -> Vec<(Option<usize>, Option<usize>)> {
+    let (n, m) = (a.len(), b.len());
+    let sim = |i: usize, j: usize| -> f32 {
+        let (x, y) = (&a[i], &b[j]);
+        if x.is_empty() && y.is_empty() {
+            return 0.35; // pages d'images seules : on les met en face si rien ne s'y oppose
+        }
+        let common = x.iter().filter(|h| y.binary_search(h).is_ok()).count();
+        common as f32 / x.len().max(y.len()) as f32
+    };
+    // Meilleur appariement dans l'ordre (comme un diff), sans croisements.
+    let mut best = vec![vec![0.0f32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            let s = sim(i, j);
+            let pair = if s >= 0.25 {
+                best[i + 1][j + 1] + s
+            } else {
+                f32::MIN
+            };
+            best[i][j] = pair.max(best[i + 1][j]).max(best[i][j + 1]);
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut rows = Vec::with_capacity(n.max(m));
+    while i < n && j < m {
+        let s = sim(i, j);
+        if s >= 0.25 && best[i][j] == best[i + 1][j + 1] + s {
+            rows.push((Some(i), Some(j)));
+            i += 1;
+            j += 1;
+        } else if best[i][j] == best[i + 1][j] {
+            rows.push((Some(i), None));
+            i += 1;
+        } else {
+            rows.push((None, Some(j)));
+            j += 1;
+        }
+    }
+    rows.extend((i..n).map(|i| (Some(i), None)));
+    rows.extend((j..m).map(|j| (None, Some(j))));
+    // Deux pages seules qui se suivent (une retirée, une ajoutée) : on les met côte à côte.
+    let mut out: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(rows.len());
+    for r in rows {
+        match (out.last_mut(), r) {
+            (Some(last @ (Some(_), None)), (None, Some(j))) => last.1 = Some(j),
+            (Some(last @ (None, Some(_))), (Some(i), None)) => last.0 = Some(i),
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 fn lay_out(
@@ -292,6 +352,7 @@ fn lay_out(
     slots: &[usize],
     changed: &[usize],
     fill: [u8; 3],
+    images: &std::collections::HashSet<String>,
 ) -> Result<PagesSide, String> {
     if docx.is_empty() {
         return Ok(PagesSide {
@@ -305,12 +366,16 @@ fn lay_out(
         .collect();
     let shaded = gitword_diff::shade_paragraphs(xml, &ordinals, &hex(fill));
     let bytes = gitword_render::replace_document_xml(docx, &shaded)?;
+    let bytes =
+        gitword_render::frame_media(&bytes, images, IMAGE_FRAME[usize::from(fill == ADDED_FILL)])
+            .unwrap_or(bytes);
+    // (les pages marquées sont cherchées plus bas, une fois la mise en page faite)
     let laid = gitword_render::Laid::open(&bytes)?;
-    let pages = if changed.is_empty() {
-        Vec::new()
-    } else {
-        laid.pages_with_color(fill)
-    };
+    let frame = IMAGE_FRAME[usize::from(fill == ADDED_FILL)];
+    let pages = laid.pages_with_marks(
+        (!changed.is_empty()).then_some(fill),
+        (!images.is_empty()).then_some(frame),
+    );
     Ok(PagesSide {
         laid: Some(Arc::new(laid)),
         changed: pages,
@@ -355,9 +420,22 @@ pub fn diff(
         })));
         ctx2.request_repaint();
         // Les deux mises en page en parallèle.
+        // Images présentes d'un seul côté (ajoutées, retirées ou remplacées).
+        let (ma, mb) = (
+            gitword_render::media_hashes(&a),
+            gitword_render::media_hashes(&b),
+        );
+        let only =
+            |x: &[(String, u64)], y: &[(String, u64)]| -> std::collections::HashSet<String> {
+                x.iter()
+                    .filter(|(_, h)| !y.iter().any(|(_, k)| k == h))
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            };
+        let (gone, new) = (only(&ma, &mb), only(&mb, &ma));
         let (l, r) = std::thread::scope(|s| {
-            let l = s.spawn(|| lay_out(&a, &xa, &sa, &ca, REMOVED_FILL));
-            let r = lay_out(&b, &xb, &sb, &cb, ADDED_FILL);
+            let l = s.spawn(|| lay_out(&a, &xa, &sa, &ca, REMOVED_FILL, &gone));
+            let r = lay_out(&b, &xb, &sb, &cb, ADDED_FILL, &new);
             (
                 l.join()
                     .unwrap_or_else(|_| Err("erreur de mise en page".into())),
@@ -365,7 +443,17 @@ pub fn diff(
             )
         });
         let result = match (l, r) {
-            (Ok(left), Ok(right)) => Ok(PagesResult { rel, left, right }),
+            (Ok(left), Ok(right)) => {
+                let keys =
+                    |p: &PagesSide| p.laid.as_ref().map(|l| l.page_keys()).unwrap_or_default();
+                let rows = align_pages(&keys(&left), &keys(&right));
+                Ok(PagesResult {
+                    rel,
+                    left,
+                    right,
+                    rows,
+                })
+            }
             (Err(e), _) | (_, Err(e)) => Err(e),
         };
         let _ = tx.send(Msg::Pages(result));
@@ -378,12 +466,18 @@ pub fn render_page(
     laid: Arc<gitword_render::Laid>,
     page: usize,
     scale: f32,
-    tx: Sender<(PageKey, Option<gitword_render::PageImage>)>,
+    tx: Sender<(PageKey, Option<egui::ColorImage>)>,
     key: PageKey,
 ) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let img = laid.render(page, scale);
+        // La conversion se fait ici, pas dans l'interface : l'image arrive prête à afficher.
+        let img = laid.render(page, scale).map(|img| {
+            egui::ColorImage::from_rgba_unmultiplied(
+                [img.width as usize, img.height as usize],
+                &img.rgba,
+            )
+        });
         let _ = tx.send((key, img));
         ctx.request_repaint();
     });
@@ -733,6 +827,22 @@ pub fn restore(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pages_mises_en_face() {
+        let a = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
+        // Une page insérée après la première.
+        let b = vec![vec![1, 2], vec![9, 10], vec![3, 4], vec![5, 6]];
+        assert_eq!(
+            super::align_pages(&a, &b),
+            [
+                (Some(0), Some(0)),
+                (None, Some(1)),
+                (Some(1), Some(2)),
+                (Some(2), Some(3))
+            ]
+        );
+    }
+
     /// Essai sur un vrai dossier : `GITWORD_ESSAI=/chemin cargo test -p gitword -- --ignored`.
     #[test]
     #[ignore]

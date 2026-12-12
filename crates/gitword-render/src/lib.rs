@@ -32,6 +32,38 @@ impl Laid {
         Ok(Self { doc, layout })
     }
 
+    /// Pour chaque page, les empreintes des paragraphes de texte qu'elle contient : sert à
+    /// mettre en face les pages qui se correspondent entre deux versions.
+    pub fn page_keys(&self) -> Vec<Vec<u64>> {
+        let mut keys = vec![Vec::new(); self.page_count()];
+        for ((story, path), places) in &self.layout.index {
+            if *story != wordcraft_doc::StoryRef::Body {
+                continue;
+            }
+            let Some(p) = self.doc.para(*story, path) else {
+                continue;
+            };
+            let text = p.plain_text();
+            let text = text.trim();
+            if text.chars().count() < 6 {
+                continue;
+            }
+            let h = hash_bytes(text.as_bytes());
+            for &(page, _) in places {
+                if let Some(k) = keys.get_mut(page)
+                    && k.last() != Some(&h)
+                {
+                    k.push(h);
+                }
+            }
+        }
+        for k in &mut keys {
+            k.sort_unstable();
+            k.dedup();
+        }
+        keys
+    }
+
     pub fn page_count(&self) -> usize {
         self.layout.pages.len()
     }
@@ -57,20 +89,30 @@ impl Laid {
     /// Les pages où apparaît la couleur `rgb` (sur une surface d'au moins quelques pixels) :
     /// sert à trouver les pages où un paragraphe a été coloré comme changé.
     pub fn pages_with_color(&self, rgb: [u8; 3]) -> Vec<usize> {
+        self.pages_with_marks(Some(rgb), None)
+    }
+
+    /// Pages où l'on voit un paragraphe surligné de la couleur `fill` (longue bande) ou une
+    /// image encadrée de la couleur `frame` (bande plus courte).
+    pub fn pages_with_marks(&self, fill: Option<[u8; 3]>, frame: Option<[u8; 3]>) -> Vec<usize> {
+        let has = |p: &PageImage, rgb: [u8; 3], need: usize, tol: u8| {
+            p.rgba.chunks_exact(p.width as usize * 4).any(|row| {
+                let mut run = 0;
+                row.as_chunks::<4>().0.iter().any(|px| {
+                    let same = px[..3].iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= tol);
+                    run = if same { run + 1 } else { 0 };
+                    run >= need
+                })
+            })
+        };
         (0..self.page_count())
             .filter(|&i| {
                 self.render(i, 0.25).is_some_and(|p| {
                     // Un paragraphe coloré fait une longue bande de cette couleur : une image
                     // qui contient la même teinte par endroits ne compte pas.
-                    let need = (p.width as usize * 3 / 10).max(8);
-                    p.rgba.chunks_exact(p.width as usize * 4).any(|row| {
-                        let mut run = 0;
-                        row.as_chunks::<4>().0.iter().any(|px| {
-                            let same = px[..3].iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 3);
-                            run = if same { run + 1 } else { 0 };
-                            run >= need
-                        })
-                    })
+                    let long = (p.width as usize * 3 / 10).max(8);
+                    fill.is_some_and(|c| has(&p, c, long, 3))
+                        || frame.is_some_and(|c| has(&p, c, 10, 14))
                 })
             })
             .collect()
@@ -282,6 +324,115 @@ pub fn convert_tiffs(docx: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out.finish().ok()?.into_inner())
+}
+
+fn is_media(n: &str) -> bool {
+    n.starts_with("word/media/")
+}
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
+/// Les images d'un document (`word/media/…`) avec l'empreinte de leur contenu.
+pub fn media_hashes(docx: &[u8]) -> Vec<(String, u64)> {
+    use std::io::Read;
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(docx)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let Ok(mut f) = zip.by_index(i) else { continue };
+        let Ok(name) = f.name().map(|n| n.to_string()) else {
+            continue;
+        };
+        if !is_media(&name) {
+            continue;
+        }
+        let mut raw = Vec::new();
+        if f.read_to_end(&mut raw).is_ok() {
+            out.push((name, hash_bytes(&raw)));
+        }
+    }
+    out
+}
+
+/// Entoure d'un cadre de couleur les images nommées (images ajoutées, retirées ou
+/// remplacées), pour qu'on les voie dans les pages comparées. Les formats qu'on ne sait pas
+/// relire (EMF, WMF…) restent tels quels.
+pub fn frame_media(
+    docx: &[u8],
+    names: &std::collections::HashSet<String>,
+    rgb: [u8; 3],
+) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    if names.is_empty() {
+        return None;
+    }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(docx)).ok()?;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::with_capacity(docx.len())));
+    for i in 0..zip.len() {
+        let name = zip.by_index_raw(i).ok()?.name().ok()?.to_string();
+        let framed = if names.contains(&name) {
+            let mut raw = Vec::new();
+            zip.by_index(i).ok()?.read_to_end(&mut raw).ok()?;
+            frame_image(&raw, &name, rgb)
+        } else {
+            None
+        };
+        match framed {
+            Some(bytes) => {
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                out.start_file(name.as_str(), opts).ok()?;
+                out.write_all(&bytes).ok()?;
+            }
+            None => out.raw_copy_file(zip.by_index_raw(i).ok()?).ok()?,
+        }
+    }
+    Some(out.finish().ok()?.into_inner())
+}
+
+/// Un cadre épais et un léger voile de couleur sur l'image ; même format en sortie
+/// (PNG pour un TIFF, comme pour l'affichage).
+fn frame_image(raw: &[u8], name: &str, rgb: [u8; 3]) -> Option<Vec<u8>> {
+    let lower = name.to_ascii_lowercase();
+    let format = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        image::ImageFormat::Jpeg
+    } else if lower.ends_with(".png") || lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        image::ImageFormat::Png
+    } else {
+        return None;
+    };
+    let img = image::load_from_memory(raw)
+        .ok()
+        .or_else(|| image::load_from_memory(&repair_tiff(raw)?).ok())?;
+    let mut img = img.to_rgba8();
+    let (w, h) = img.dimensions();
+    let border = ((w.min(h) as f32) * 0.045).clamp(3.0, 60.0) as u32;
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let edge = x < border || y < border || x + border >= w || y + border >= h;
+        let k = if edge { 1.0 } else { 0.12 };
+        for c in 0..3 {
+            p[c] = (p[c] as f32 * (1.0 - k) + rgb[c] as f32 * k) as u8;
+        }
+        if edge {
+            p[3] = 255;
+        }
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    if format == image::ImageFormat::Jpeg {
+        image::DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .write_to(&mut out, format)
+            .ok()?;
+    } else {
+        img.write_to(&mut out, format).ok()?;
+    }
+    Some(out.into_inner())
 }
 
 #[cfg(test)]

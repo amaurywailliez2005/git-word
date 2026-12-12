@@ -8,21 +8,29 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::sync::Arc;
 
-use gitword_render::{Laid, PageImage};
+use gitword_render::Laid;
 
 use crate::jobs::{self, PageKey, PagesResult, PagesSide};
 
 const GAP: f32 = 12.0;
-/// Images de pages gardées en mémoire au plus.
-const KEEP: usize = 48;
+/// Images nettes gardées en mémoire au plus.
+const KEEP: usize = 24;
+/// Aperçus flous gardés en mémoire au plus.
+const KEEP_THUMBS: usize = 200;
+/// Largeur des aperçus flous, affichés tout de suite en attendant l'image nette.
+const THUMB: u32 = 240;
+/// Rendus en cours au plus : le reste attend, l'interface reste fluide.
+const MAX_INFLIGHT: usize = 3;
+/// Marge (en points) préparée au-dessus et au-dessous de l'écran.
+const MARGIN: f32 = 900.0;
 
 pub struct PageView {
     pages: Option<PagesResult>,
     generation: u64,
     textures: HashMap<PageKey, TextureHandle>,
     pending: HashSet<PageKey>,
-    tx: Sender<(PageKey, Option<PageImage>)>,
-    rx: Receiver<(PageKey, Option<PageImage>)>,
+    tx: Sender<(PageKey, Option<egui::ColorImage>)>,
+    rx: Receiver<(PageKey, Option<egui::ColorImage>)>,
     /// Changement affiché (navigation « précédent / suivant »).
     change: usize,
     /// Défilement demandé : [aller au changement `change`, aller à cette hauteur].
@@ -88,13 +96,9 @@ impl PageView {
             if key.generation != self.generation {
                 continue;
             }
-            if let Some(img) = img {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [img.width as usize, img.height as usize],
-                    &img.rgba,
-                );
+            if let Some(image) = img {
                 let tex = ctx.load_texture(
-                    format!("page-{}-{}", key.side, key.page),
+                    format!("page-{}-{}-{}", key.side, key.page, key.width),
                     image,
                     egui::TextureOptions::LINEAR,
                 );
@@ -104,23 +108,8 @@ impl PageView {
         let Some(pages) = self.pages.take() else {
             return;
         };
-        // Les changements, dans l'ordre des pages (rangées), des deux côtés à la fois.
-        let mut rows_changed: Vec<usize> = pages
-            .left
-            .changed
-            .iter()
-            .chain(&pages.right.changed)
-            .copied()
-            .collect();
-        rows_changed.sort_unstable();
-        rows_changed.dedup();
-        let n = rows_changed.len();
-        if self.change >= n.max(1) {
-            self.change = n.saturating_sub(1);
-        }
-
-        // Géométrie : une rangée par numéro de page, les deux côtés à la même hauteur,
-        // un seul défilement pour les deux.
+        // Géométrie : une rangée par paire de pages qui se correspondent, les deux côtés à la
+        // même hauteur, un seul défilement pour les deux.
         let width = ui.available_width() - RULER - 4.0;
         let col = ((width - GAP) / 2.0).max(150.0);
         let page_w = col - 16.0;
@@ -135,15 +124,40 @@ impl PageView {
             })
         };
         let (hl, hr) = (heights(&pages.left), heights(&pages.right));
-        let rows = hl.len().max(hr.len());
-        let row_h: Vec<f32> = (0..rows)
-            .map(|i| {
-                hl.get(i)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .max(hr.get(i).copied().unwrap_or(0.0))
+        let pairs: Vec<(Option<usize>, Option<usize>)> = if pages.rows.is_empty() {
+            (0..hl.len().max(hr.len()))
+                .map(|i| ((i < hl.len()).then_some(i), (i < hr.len()).then_some(i)))
+                .collect()
+        } else {
+            pages.rows.clone()
+        };
+        let rows = pairs.len();
+        let get = |h: &[f32], p: Option<usize>| p.and_then(|p| h.get(p).copied());
+        let row_h: Vec<f32> = pairs
+            .iter()
+            .map(|&(l, r)| get(&hl, l).unwrap_or(0.0).max(get(&hr, r).unwrap_or(0.0)))
+            .map(|h| if h > 0.0 { h } else { page_w * 1.414 })
+            .collect();
+        // Rangées où il y a un changement, d'un côté ou de l'autre.
+        let row_side_changed = |i: usize, side: u8| -> bool {
+            let (l, r) = pairs[i];
+            if side == 0 {
+                l.is_some_and(|p| pages.left.changed.contains(&p))
+            } else {
+                r.is_some_and(|p| pages.right.changed.contains(&p))
+            }
+        };
+        let rows_changed: Vec<usize> = (0..rows)
+            .filter(|&i| {
+                row_side_changed(i, 0)
+                    || row_side_changed(i, 1)
+                    || pairs[i].0.is_none() != pairs[i].1.is_none()
             })
             .collect();
+        let n = rows_changed.len();
+        if self.change >= n.max(1) {
+            self.change = n.saturating_sub(1);
+        }
         let mut row_top = Vec::with_capacity(rows + 1);
         let mut y = 0.0;
         for h in &row_h {
@@ -214,21 +228,48 @@ impl PageView {
             let painter = ui.painter_at(rect);
             for i in 0..rows {
                 let top = row_top[i];
-                if top + row_h[i] < viewport.min.y - 400.0 || top > viewport.max.y + 400.0 {
+                if top + row_h[i] < viewport.min.y - MARGIN || top > viewport.max.y + MARGIN {
                     continue;
                 }
+                let on_screen = top + row_h[i] >= viewport.min.y && top <= viewport.max.y;
                 for side in 0..2u8 {
-                    let (ps, hs) = if side == 0 {
-                        (&pages.left, &hl)
+                    let (ps, hs, p) = if side == 0 {
+                        (&pages.left, &hl, pairs[i].0)
                     } else {
-                        (&pages.right, &hr)
+                        (&pages.right, &hr, pairs[i].1)
                     };
                     let x = if side == 0 { 0.0 } else { col + GAP };
                     let origin = rect.min + Vec2::new(x + 8.0, top);
-                    match (hs.get(i), &ps.laid) {
-                        (Some(h), Some(laid)) => {
-                            let r = egui::Rect::from_min_size(origin, Vec2::new(page_w, *h));
-                            self.page(&painter, r, side, i, ps, laid, px, &mut acc);
+                    match (p.and_then(|p| hs.get(p).map(|h| (p, *h))), &ps.laid) {
+                        (Some((p, h)), Some(laid)) => {
+                            let r = egui::Rect::from_min_size(origin, Vec2::new(page_w, h));
+                            self.page(&painter, r, side, p, ps, laid, px, on_screen, &mut acc);
+                        }
+                        (None, Some(_)) => {
+                            // La page n'existe que de l'autre côté : un emplacement vide le dit.
+                            let r = egui::Rect::from_min_size(
+                                origin,
+                                Vec2::new(page_w, row_h[i].min(260.0)),
+                            );
+                            let c = if side == 0 { GREEN } else { RED };
+                            painter.rect(
+                                r,
+                                6.0,
+                                c.gamma_multiply(0.06),
+                                Stroke::new(1.5, c.gamma_multiply(0.6)),
+                                StrokeKind::Inside,
+                            );
+                            painter.text(
+                                r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                if side == 0 {
+                                    "Page ajoutée →"
+                                } else {
+                                    "← Page retirée"
+                                },
+                                egui::FontId::proportional(15.0),
+                                c,
+                            );
                         }
                         _ if i == 0 => {
                             painter.text(
@@ -259,11 +300,16 @@ impl PageView {
             ),
         );
         painter.rect_filled(thumb, 3.0, vis.widgets.inactive.bg_fill);
-        for (side, ps) in [(0, &pages.left), (1, &pages.right)] {
+        for side in 0..2u8 {
             let c = if side == 0 { RED } else { GREEN };
             let half = ruler_rect.width() / 2.0;
-            for &p in &ps.changed {
-                if p >= rows {
+            for p in 0..rows {
+                let alone = if side == 0 {
+                    pairs[p].0.is_some() && pairs[p].1.is_none()
+                } else {
+                    pairs[p].1.is_some() && pairs[p].0.is_none()
+                };
+                if !row_side_changed(p, side) && !alone {
                     continue;
                 }
                 let y0 = ruler_rect.min.y + row_top[p] * scale;
@@ -305,11 +351,23 @@ impl PageView {
             }
         }
 
-        // Mémoire : on jette les images loin de l'écran.
-        if self.textures.len() > KEEP {
-            self.textures.retain(|k, _| acc.visible.contains(k));
+        // Mémoire : on jette les images loin de l'écran (les nettes d'abord, les aperçus plus tard).
+        let sharp = self.textures.keys().filter(|k| k.width != THUMB).count();
+        if sharp > KEEP {
+            self.textures
+                .retain(|k, _| k.width == THUMB || acc.visible.contains(k));
         }
-        for (key, laid, scale) in acc.wanted {
+        if self.textures.len() - sharp.min(self.textures.len()) > KEEP_THUMBS {
+            self.textures
+                .retain(|k, _| k.width != THUMB || acc.visible.contains(k));
+        }
+        // Les plus urgents d'abord : aperçus à l'écran, images nettes à l'écran, puis la marge.
+        acc.wanted.sort_by_key(|(_, _, _, prio)| *prio);
+        for (key, laid, scale, _) in acc.wanted {
+            if self.pending.len() >= MAX_INFLIGHT {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                break;
+            }
             if self.pending.insert(key) {
                 jobs::render_page(&ctx, laid, key.page, scale, self.tx.clone(), key);
             }
@@ -327,6 +385,7 @@ impl PageView {
         ps: &PagesSide,
         laid: &Arc<Laid>,
         px: u32,
+        on_screen: bool,
         acc: &mut Frame,
     ) {
         let key = PageKey {
@@ -335,7 +394,13 @@ impl PageView {
             width: px,
             generation: self.generation,
         };
+        let thumb = PageKey {
+            width: THUMB,
+            ..key
+        };
         acc.visible.insert(key);
+        acc.visible.insert(thumb);
+        let w = laid.page_size(i).0.max(1.0);
         painter.rect_filled(
             r.translate(Vec2::new(0.0, 2.0)).expand(1.0),
             4.0,
@@ -349,17 +414,25 @@ impl PageView {
                 Color32::WHITE,
             );
         } else {
-            painter.rect_filled(r, 2.0, Color32::WHITE);
-            painter.text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("page {}…", i + 1),
-                egui::FontId::proportional(13.0),
-                Color32::GRAY,
-            );
+            // En attendant l'image nette : l'aperçu flou, sinon une page blanche.
+            if let Some(tex) = self.textures.get(&thumb) {
+                painter.image(
+                    tex.id(),
+                    r,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                painter.rect_filled(r, 2.0, Color32::WHITE);
+                if !self.pending.contains(&thumb) {
+                    let prio = if on_screen { 0 } else { 2 };
+                    acc.wanted
+                        .push((thumb, laid.clone(), THUMB as f32 / w, prio));
+                }
+            }
             if !self.pending.contains(&key) {
-                let w = laid.page_size(i).0.max(1.0);
-                acc.wanted.push((key, laid.clone(), px as f32 / w));
+                let prio = if on_screen { 1 } else { 3 };
+                acc.wanted.push((key, laid.clone(), px as f32 / w, prio));
             }
         }
         if ps.changed.contains(&i) {
@@ -385,7 +458,8 @@ const RULER: f32 = 14.0;
 #[derive(Default)]
 struct Frame {
     visible: HashSet<PageKey>,
-    wanted: Vec<(PageKey, Arc<Laid>, f32)>,
+    /// Rendus à lancer : clé, mise en page, échelle, priorité (0 = le plus urgent).
+    wanted: Vec<(PageKey, Arc<Laid>, f32, u8)>,
 }
 
 fn list(pages: &[usize]) -> String {
