@@ -19,6 +19,7 @@ pub struct Laid {
 impl Laid {
     /// Lit un .docx (en mémoire) et le met en page.
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
+        load_office_fonts();
         let t = Instant::now();
         let converted = convert_tiffs(bytes);
         let bytes = converted.as_deref().unwrap_or(bytes);
@@ -324,6 +325,62 @@ pub fn convert_tiffs(docx: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out.finish().ok()?.into_inner())
+}
+
+/// Dossiers où Office range les polices qu'il télécharge à la demande (Aptos, la police par
+/// défaut des documents Word récents, en fait partie). Elles ne sont pas installées dans le
+/// système : sans elles, le texte prend une autre police et les pages ne tombent plus pareil.
+fn office_font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+        let l = std::path::PathBuf::from(l);
+        dirs.push(
+            l.join("Microsoft")
+                .join("FontCache")
+                .join("4")
+                .join("CloudFonts"),
+        );
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        let h = std::path::PathBuf::from(h);
+        dirs.push(h.join("Library/Group Containers/UBF8T346G9.Office/FontCache/4/CloudFonts"));
+    }
+    dirs
+}
+
+/// Ajoute une fois pour toutes les polices d'Office à celles que voit la mise en page.
+pub fn load_office_fonts() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let t = Instant::now();
+        let mut files = Vec::new();
+        let mut stack = office_font_dirs();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| {
+                    let x = x.to_string_lossy().to_ascii_lowercase();
+                    x == "ttf" || x == "otf" || x == "ttc"
+                }) && let Ok(b) = std::fs::read(&p)
+                {
+                    files.push(b);
+                }
+            }
+        }
+        if !files.is_empty() {
+            let db = wordcraft_fonts::FontDb::global();
+            let n: usize = files.into_iter().map(|b| db.add_font(b)).sum();
+            if std::env::var_os("GITWORD_DEBUG").is_some() {
+                eprintln!("polices d'Office : {n} style(s) ajouté(s)");
+            }
+        }
+        log_ms("polices d'Office", t);
+    });
 }
 
 fn is_media(n: &str) -> bool {

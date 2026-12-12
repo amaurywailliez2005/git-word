@@ -10,11 +10,12 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 # Rendu Word : briques de WordCraft (https://github.com/storytold/wordcraft), version figée.
-wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
-wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
-wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
-wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
-wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "56d7f3a0947cefc53e4d79c080929b76865f1523" }
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "286aa144262585486645b852ae64dd36ece6478b" }
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "286aa144262585486645b852ae64dd36ece6478b" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "286aa144262585486645b852ae64dd36ece6478b" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "286aa144262585486645b852ae64dd36ece6478b" }
+wordcraft-fonts = { git = "https://github.com/storytold/wordcraft", rev = "286aa144262585486645b852ae64dd36ece6478b" }
+wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "286aa144262585486645b852ae64dd36ece6478b" }
 gitword-core = { path = "crates/gitword-core" }
 gitword-store = { path = "crates/gitword-store" }
 gitword-diff = { path = "crates/gitword-diff" }
