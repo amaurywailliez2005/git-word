@@ -10,6 +10,18 @@ pub struct PageImage {
     pub rgba: Vec<u8>,
 }
 
+/// Un morceau horizontal d'une page qui appartient à un bloc du document (un paragraphe ou
+/// un tableau de premier niveau), de son haut jusqu'au haut du bloc suivant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Band {
+    /// Numéro du bloc dans le document (dans l'ordre de lecture).
+    pub block: u32,
+    pub page: usize,
+    /// Haut et bas du morceau, en points depuis le haut de la page.
+    pub y0: f32,
+    pub y1: f32,
+}
+
 /// Un document mis en page, prêt à rendre ses pages une à une.
 pub struct Laid {
     doc: wordcraft_doc::Document,
@@ -63,6 +75,139 @@ impl Laid {
             k.dedup();
         }
         keys
+    }
+
+    /// Le texte des pages découpé en morceaux, un par bloc (paragraphe ou tableau) et par
+    /// page, dans l'ordre de lecture, avec l'empreinte du contenu de chaque bloc. Deux
+    /// versions du document se mettent ainsi en face bloc par bloc. Les en-têtes et pieds de
+    /// page sont laissés de côté : un saut de page ne décale presque rien.
+    pub fn bands(&self) -> (Vec<Band>, std::collections::HashMap<u32, u64>) {
+        use std::collections::HashMap;
+        use wordcraft_doc::StoryRef;
+        use wordcraft_layout::Placed;
+        let mut bands: Vec<Band> = Vec::new();
+        let mut media: HashMap<u32, Vec<String>> = HashMap::new();
+        for (page, pg) in self.layout.pages.iter().enumerate() {
+            // Haut de chaque bloc sur cette page, et bas du contenu.
+            let mut tops: HashMap<u32, f32> = HashMap::new();
+            let mut bottom = f32::MIN;
+            let mut first = f32::MAX;
+            for item in &pg.items {
+                let (block, y, end) = match item {
+                    Placed::Lines {
+                        story: StoryRef::Body,
+                        path,
+                        para,
+                        l0,
+                        l1,
+                        y,
+                        ..
+                    } => {
+                        let h = match (para.lines.get(*l0), para.lines.get(l1.saturating_sub(1))) {
+                            (Some(a), Some(z)) => z.top + z.height - a.top,
+                            _ => 0.0,
+                        };
+                        (path.0.first().copied(), *y, y + h)
+                    }
+                    Placed::Cell {
+                        story: StoryRef::Body,
+                        table,
+                        rect,
+                        ..
+                    } => (table.0.first().copied(), rect.y, rect.y + rect.h),
+                    Placed::Image {
+                        story: StoryRef::Body,
+                        path,
+                        media: m,
+                        rect,
+                        ..
+                    } => {
+                        if let Some(&b) = path.0.first() {
+                            media.entry(b).or_default().push(m.clone());
+                        }
+                        (None, rect.y, rect.y + rect.h)
+                    }
+                    _ => continue,
+                };
+                bottom = bottom.max(end);
+                first = first.min(y);
+                if let Some(b) = block {
+                    let t = tops.entry(b).or_insert(y);
+                    *t = t.min(y);
+                }
+            }
+            let mut order: Vec<(f32, u32)> = tops.into_iter().map(|(b, y)| (y, b)).collect();
+            order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let end = if bottom > f32::MIN {
+                (bottom + 4.0).min(pg.h)
+            } else {
+                pg.h
+            };
+            if order.is_empty() {
+                // Page sans texte (images seules…) : rattachée au bloc précédent.
+                let block = bands.last().map_or(0, |b| b.block);
+                let start = if first < f32::MAX {
+                    (first - 4.0).max(0.0)
+                } else {
+                    0.0
+                };
+                bands.push(Band {
+                    block,
+                    page,
+                    y0: start,
+                    y1: end.max(start + 1.0),
+                });
+                continue;
+            }
+            for (k, &(y, block)) in order.iter().enumerate() {
+                // Le premier bloc de la page commence avec ce qui est au-dessus de lui (une
+                // image flottante…), sans l'en-tête.
+                let y0 = if k == 0 {
+                    (first.min(y) - 2.0).max(0.0)
+                } else {
+                    (y - 2.0).max(0.0)
+                };
+                let y1 = order.get(k + 1).map_or(end, |n| (n.0 - 2.0).max(0.0));
+                if y1 > y0 {
+                    bands.push(Band {
+                        block,
+                        page,
+                        y0,
+                        y1,
+                    });
+                } else if let Some(last) = bands.last_mut().filter(|l| l.page == page) {
+                    // Deux blocs à la même hauteur (colonnes…) : on les garde ensemble.
+                    last.y1 = last.y1.max(y1);
+                }
+            }
+        }
+        // Empreinte de chaque bloc : son texte (et ses images).
+        let mut texts: HashMap<u32, Vec<(Vec<u32>, String)>> = HashMap::new();
+        for (story, path) in self.layout.index.keys() {
+            if *story != StoryRef::Body {
+                continue;
+            }
+            let (Some(&b), Some(p)) = (path.0.first(), self.doc.para(*story, path)) else {
+                continue;
+            };
+            texts
+                .entry(b)
+                .or_default()
+                .push((path.0.clone(), p.plain_text().trim().to_string()));
+        }
+        let mut keys = HashMap::new();
+        for band in &bands {
+            keys.entry(band.block).or_insert_with(|| {
+                let mut t = texts.get(&band.block).cloned().unwrap_or_default();
+                t.sort();
+                let mut all: String = t.into_iter().map(|(_, s)| s + "\n").collect();
+                for m in media.get(&band.block).into_iter().flatten() {
+                    all.push_str(m);
+                }
+                hash_bytes(all.as_bytes())
+            });
+        }
+        (bands, keys)
     }
 
     pub fn page_count(&self) -> usize {

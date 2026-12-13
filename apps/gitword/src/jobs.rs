@@ -294,71 +294,143 @@ fn hex(c: [u8; 3]) -> String {
 /// Un côté mis en page, avec les pages où il y a des changements.
 pub struct PagesSide {
     pub laid: Option<Arc<gitword_render::Laid>>,
-    pub changed: Vec<usize>,
 }
 
 pub struct PagesResult {
     pub rel: String,
     pub left: PagesSide,
     pub right: PagesSide,
-    /// Rangées affichées : la page de gauche et celle de droite mises en face
-    /// (`None` quand la page n'existe que d'un côté).
-    pub rows: Vec<(Option<usize>, Option<usize>)>,
+    /// Rangées affichées : les passages de gauche et de droite mis en face.
+    pub rows: Vec<AlignedRow>,
 }
 
-/// Met en face les pages qui se correspondent, d'après les paragraphes qu'elles partagent.
-/// Une page ajoutée ou retirée reste seule sur sa rangée, au lieu de décaler toute la suite.
-pub fn align_pages(a: &[Vec<u64>], b: &[Vec<u64>]) -> Vec<(Option<usize>, Option<usize>)> {
-    let (n, m) = (a.len(), b.len());
-    let sim = |i: usize, j: usize| -> f32 {
-        let (x, y) = (&a[i], &b[j]);
-        if x.is_empty() && y.is_empty() {
-            return 0.35; // pages d'images seules : on les met en face si rien ne s'y oppose
-        }
-        let common = x.iter().filter(|h| y.binary_search(h).is_ok()).count();
-        common as f32 / x.len().max(y.len()) as f32
-    };
-    // Meilleur appariement dans l'ordre (comme un diff), sans croisements.
-    let mut best = vec![vec![0.0f32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            let s = sim(i, j);
-            let pair = if s >= 0.25 {
-                best[i + 1][j + 1] + s
-            } else {
-                f32::MIN
-            };
-            best[i][j] = pair.max(best[i + 1][j]).max(best[i][j + 1]);
+/// Un morceau de page : de `y0` à `y1` (en points) de la page `page`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Strip {
+    pub page: usize,
+    pub y0: f32,
+    pub y1: f32,
+}
+
+/// Une rangée de l'affichage : ce qui est montré à gauche et à droite, à la même hauteur.
+/// Un côté vide (ou plus court) laisse une zone grise : le document y est « ouvert ».
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlignedRow {
+    pub left: Vec<Strip>,
+    pub right: Vec<Strip>,
+    /// Les deux côtés diffèrent ici.
+    pub changed: bool,
+}
+
+/// Les blocs d'un côté, dans l'ordre : empreinte et morceaux de pages.
+fn blocks_of(laid: &gitword_render::Laid) -> Vec<(u64, Vec<Strip>)> {
+    let (bands, keys) = laid.bands();
+    let mut out: Vec<(u32, u64, Vec<Strip>)> = Vec::new();
+    for b in bands {
+        let strip = Strip {
+            page: b.page,
+            y0: b.y0,
+            y1: b.y1,
+        };
+        match out.last_mut() {
+            Some((block, _, strips)) if *block == b.block => strips.push(strip),
+            _ => out.push((
+                b.block,
+                keys.get(&b.block).copied().unwrap_or(0),
+                vec![strip],
+            )),
         }
     }
+    out.into_iter().map(|(_, k, s)| (k, s)).collect()
+}
+
+/// Met en face les blocs identiques des deux versions (comme un diff ligne à ligne) : les
+/// passages qui n'ont pas changé restent toujours à la même hauteur des deux côtés.
+pub fn align_blocks(a: &[(u64, Vec<Strip>)], b: &[(u64, Vec<Strip>)]) -> Vec<AlignedRow> {
+    let (n, m) = (a.len(), b.len());
+    // Début et fin communs, puis plus longue sous-suite commune sur le reste.
+    let mut pre = 0;
+    while pre < n && pre < m && a[pre].0 == b[pre].0 {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < n - pre && suf < m - pre && a[n - 1 - suf].0 == b[m - 1 - suf].0 {
+        suf += 1;
+    }
+    let (ai, bi) = (&a[pre..n - suf], &b[pre..m - suf]);
+    let (p, q) = (ai.len(), bi.len());
+    let mut lcs = vec![0u32; (p + 1) * (q + 1)];
+    let at = |i: usize, j: usize| i * (q + 1) + j;
+    for i in (0..p).rev() {
+        for j in (0..q).rev() {
+            lcs[at(i, j)] = if ai[i].0 == bi[j].0 {
+                lcs[at(i + 1, j + 1)] + 1
+            } else {
+                lcs[at(i + 1, j)].max(lcs[at(i, j + 1)])
+            };
+        }
+    }
+    // Suite d'opérations : Some((i, j)) = blocs identiques, sinon retirés / ajoutés.
+    let mut ops: Vec<(Option<usize>, Option<usize>)> =
+        (0..pre).map(|k| (Some(k), Some(k))).collect();
     let (mut i, mut j) = (0, 0);
-    let mut rows = Vec::with_capacity(n.max(m));
-    while i < n && j < m {
-        let s = sim(i, j);
-        if s >= 0.25 && best[i][j] == best[i + 1][j + 1] + s {
-            rows.push((Some(i), Some(j)));
+    while i < p || j < q {
+        if i < p && j < q && ai[i].0 == bi[j].0 {
+            ops.push((Some(pre + i), Some(pre + j)));
             i += 1;
             j += 1;
-        } else if best[i][j] == best[i + 1][j] {
-            rows.push((Some(i), None));
+        } else if j >= q || (i < p && lcs[at(i + 1, j)] >= lcs[at(i, j + 1)]) {
+            ops.push((Some(pre + i), None));
             i += 1;
         } else {
-            rows.push((None, Some(j)));
+            ops.push((None, Some(pre + j)));
             j += 1;
         }
     }
-    rows.extend((i..n).map(|i| (Some(i), None)));
-    rows.extend((j..m).map(|j| (None, Some(j))));
-    // Deux pages seules qui se suivent (une retirée, une ajoutée) : on les met côte à côte.
-    let mut out: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(rows.len());
-    for r in rows {
-        match (out.last_mut(), r) {
-            (Some(last @ (Some(_), None)), (None, Some(j))) => last.1 = Some(j),
-            (Some(last @ (None, Some(_))), (Some(i), None)) => last.0 = Some(i),
-            _ => out.push(r),
+    ops.extend((0..suf).map(|k| (Some(n - suf + k), Some(m - suf + k))));
+
+    // Rangées : un bloc identique par rangée ; un passage changé met en face ses blocs
+    // retirés et ajoutés deux à deux, le surplus d'un côté dans une dernière rangée.
+    let mut rows = Vec::new();
+    let mut k = 0;
+    while k < ops.len() {
+        if let (Some(x), Some(y)) = ops[k] {
+            rows.push(AlignedRow {
+                left: a[x].1.clone(),
+                right: b[y].1.clone(),
+                changed: false,
+            });
+            k += 1;
+            continue;
+        }
+        let (mut gone, mut new) = (Vec::new(), Vec::new());
+        while k < ops.len() && !matches!(ops[k], (Some(_), Some(_))) {
+            match ops[k] {
+                (Some(x), None) => gone.push(x),
+                (None, Some(y)) => new.push(y),
+                _ => {}
+            }
+            k += 1;
+        }
+        let pairs = gone.len().min(new.len());
+        for t in 0..pairs {
+            rows.push(AlignedRow {
+                left: a[gone[t]].1.clone(),
+                right: b[new[t]].1.clone(),
+                changed: true,
+            });
+        }
+        let rest_l: Vec<Strip> = gone[pairs..].iter().flat_map(|&x| a[x].1.clone()).collect();
+        let rest_r: Vec<Strip> = new[pairs..].iter().flat_map(|&y| b[y].1.clone()).collect();
+        if !rest_l.is_empty() || !rest_r.is_empty() {
+            rows.push(AlignedRow {
+                left: rest_l,
+                right: rest_r,
+                changed: true,
+            });
         }
     }
-    out
+    rows
 }
 
 fn lay_out(
@@ -370,10 +442,7 @@ fn lay_out(
     images: &std::collections::HashSet<String>,
 ) -> Result<PagesSide, String> {
     if docx.is_empty() {
-        return Ok(PagesSide {
-            laid: None,
-            changed: Vec::new(),
-        });
+        return Ok(PagesSide { laid: None });
     }
     let ordinals = changed
         .iter()
@@ -384,16 +453,9 @@ fn lay_out(
     let bytes =
         gitword_render::frame_media(&bytes, images, IMAGE_FRAME[usize::from(fill == ADDED_FILL)])
             .unwrap_or(bytes);
-    // (les pages marquées sont cherchées plus bas, une fois la mise en page faite)
     let laid = gitword_render::Laid::open(&bytes)?;
-    let frame = IMAGE_FRAME[usize::from(fill == ADDED_FILL)];
-    let pages = laid.pages_with_marks(
-        (!changed.is_empty()).then_some(fill),
-        (!images.is_empty()).then_some(frame),
-    );
     Ok(PagesSide {
         laid: Some(Arc::new(laid)),
-        changed: pages,
     })
 }
 
@@ -459,9 +521,8 @@ pub fn diff(
         });
         let result = match (l, r) {
             (Ok(left), Ok(right)) => {
-                let keys =
-                    |p: &PagesSide| p.laid.as_ref().map(|l| l.page_keys()).unwrap_or_default();
-                let rows = align_pages(&keys(&left), &keys(&right));
+                let blocks = |p: &PagesSide| p.laid.as_deref().map(blocks_of).unwrap_or_default();
+                let rows = align_blocks(&blocks(&left), &blocks(&right));
                 Ok(PagesResult {
                     rel,
                     left,
@@ -773,18 +834,34 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn pages_mises_en_face() {
-        let a = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
-        // Une page insérée après la première.
-        let b = vec![vec![1, 2], vec![9, 10], vec![3, 4], vec![5, 6]];
+    fn passages_mis_en_face() {
+        use super::{Strip, align_blocks};
+        let st = |p: usize, y: f32| {
+            vec![Strip {
+                page: p,
+                y0: y,
+                y1: y + 10.0,
+            }]
+        };
+        let a = vec![(1, st(0, 0.0)), (2, st(0, 10.0)), (3, st(0, 20.0))];
+        // Un bloc ajouté entre le premier et le deuxième, le troisième modifié.
+        let b = vec![
+            (1, st(0, 0.0)),
+            (9, st(0, 10.0)),
+            (2, st(0, 20.0)),
+            (4, st(0, 30.0)),
+        ];
+        let rows = align_blocks(&a, &b);
+        let shape: Vec<(usize, usize, bool)> = rows
+            .iter()
+            .map(|r| (r.left.len(), r.right.len(), r.changed))
+            .collect();
         assert_eq!(
-            super::align_pages(&a, &b),
-            [
-                (Some(0), Some(0)),
-                (None, Some(1)),
-                (Some(1), Some(2)),
-                (Some(2), Some(3))
-            ]
+            shape,
+            [(1, 1, false), (0, 1, true), (1, 1, false), (1, 1, true)]
         );
+        // Le bloc 2 est à la même rangée des deux côtés.
+        assert_eq!(rows[2].left[0].y0, 10.0);
+        assert_eq!(rows[2].right[0].y0, 20.0);
     }
 }

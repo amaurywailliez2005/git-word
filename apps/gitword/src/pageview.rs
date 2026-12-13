@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use eframe::egui::{self, Color32, RichText, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, TextureHandle, Vec2};
 use std::sync::Arc;
 
 use gitword_render::Laid;
@@ -166,53 +166,58 @@ impl PageView {
         let Some(pages) = self.pages.take() else {
             return;
         };
-        // Géométrie : une rangée par paire de pages qui se correspondent, les deux côtés à la
-        // même hauteur, un seul défilement pour les deux.
+        // Géométrie : les deux versions découpées en passages mis en face (voir
+        // `jobs::align_blocks`). Un passage identique est toujours à la même hauteur des deux
+        // côtés ; là où un côté a du contenu en plus, l'autre montre une zone grise.
         let width = ui.available_width() - RULER - 4.0;
         let col = ((width - GAP) / 2.0).max(150.0);
         let page_w = col - 16.0;
-        let heights = |ps: &PagesSide| -> Vec<f32> {
+        let sizes = |ps: &PagesSide| -> Vec<(f32, f32)> {
             ps.laid.as_ref().map_or_else(Vec::new, |l| {
-                (0..l.page_count())
-                    .map(|i| {
-                        let (w, h) = l.page_size(i);
-                        page_w * h / w.max(1.0)
-                    })
-                    .collect()
+                (0..l.page_count()).map(|i| l.page_size(i)).collect()
             })
         };
-        let (hl, hr) = (heights(&pages.left), heights(&pages.right));
-        let pairs: Vec<(Option<usize>, Option<usize>)> = if pages.rows.is_empty() {
-            (0..hl.len().max(hr.len()))
-                .map(|i| ((i < hl.len()).then_some(i), (i < hr.len()).then_some(i)))
-                .collect()
-        } else {
-            pages.rows.clone()
+        let size = [sizes(&pages.left), sizes(&pages.right)];
+        // Points → écran, pour une page d'un côté.
+        let k = |side: usize, page: usize| -> f32 {
+            size[side].get(page).map_or(1.0, |s| page_w / s.0.max(1.0))
         };
-        let rows = pairs.len();
-        let get = |h: &[f32], p: Option<usize>| p.and_then(|p| h.get(p).copied());
-        let row_h: Vec<f32> = pairs
-            .iter()
-            .map(|&(l, r)| get(&hl, l).unwrap_or(0.0).max(get(&hr, r).unwrap_or(0.0)))
-            .map(|h| if h > 0.0 { h } else { page_w * 1.414 })
-            .collect();
-        // Rangées où il y a un changement, d'un côté ou de l'autre.
-        let row_side_changed = |i: usize, side: u8| -> bool {
-            let (l, r) = pairs[i];
-            if side == 0 {
-                l.is_some_and(|p| pages.left.changed.contains(&p))
-            } else {
-                r.is_some_and(|p| pages.right.changed.contains(&p))
+        let rows = pages.rows.len();
+        // Pour chaque rangée et chaque côté : les morceaux (morceau, décalage, hauteur) et la
+        // hauteur occupée. Un changement de page laisse un petit espace, comme entre deux pages.
+        let mut geo: Vec<[SideGeo; 2]> = Vec::with_capacity(rows);
+        let mut row_h = Vec::with_capacity(rows);
+        let mut prev: [Option<usize>; 2] = [None, None];
+        for row in &pages.rows {
+            let mut sides: [SideGeo; 2] = Default::default();
+            for (side, strips) in [&row.left, &row.right].into_iter().enumerate() {
+                let mut y = 0.0;
+                for st in strips {
+                    if prev[side].is_some_and(|p| p != st.page) {
+                        y += PAGE_GAP;
+                    }
+                    prev[side] = Some(st.page);
+                    let h = (st.y1 - st.y0) * k(side, st.page);
+                    sides[side].0.push((*st, y, h));
+                    y += h;
+                }
+                sides[side].1 = y;
             }
-        };
-        let rows_changed: Vec<usize> = (0..rows)
-            .filter(|&i| {
-                row_side_changed(i, 0)
-                    || row_side_changed(i, 1)
-                    || pairs[i].0.is_none() != pairs[i].1.is_none()
-            })
-            .collect();
-        let n = rows_changed.len();
+            row_h.push(sides[0].1.max(sides[1].1).max(1.0));
+            geo.push(sides);
+        }
+        // Les changements : chaque suite de rangées changées compte pour un.
+        let mut hunks: Vec<(usize, usize)> = Vec::new();
+        for (i, row) in pages.rows.iter().enumerate() {
+            if !row.changed {
+                continue;
+            }
+            match hunks.last_mut() {
+                Some((_, end)) if *end == i => *end = i + 1,
+                _ => hunks.push((i, i + 1)),
+            }
+        }
+        let n = hunks.len();
         if self.change >= n.max(1) {
             self.change = n.saturating_sub(1);
         }
@@ -220,10 +225,10 @@ impl PageView {
         let mut y = 0.0;
         for h in &row_h {
             row_top.push(y);
-            y += h + GAP;
+            y += h;
         }
-        let total = y;
-        row_top.push(total);
+        let total = y + 40.0;
+        row_top.push(y);
 
         self.count = n;
 
@@ -235,9 +240,9 @@ impl PageView {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink(false);
         if self.scroll_to[0].is_some()
-            && let Some(&row) = rows_changed.get(self.change)
+            && let Some(&(row, _)) = hunks.get(self.change)
         {
-            area = area.vertical_scroll_offset((row_top[row] - 8.0).max(0.0));
+            area = area.vertical_scroll_offset((row_top[row] - 80.0).max(0.0));
         } else if let Some(y) = self.scroll_to[1].filter(|y| y.is_finite()) {
             area = area.vertical_scroll_offset(y.max(0.0));
         }
@@ -251,66 +256,73 @@ impl PageView {
         let mut scroll_ui = ui.new_child(egui::UiBuilder::new().max_rect(
             egui::Rect::from_min_max(full.min, egui::pos2(full.max.x - RULER - 4.0, full.max.y)),
         ));
+        let gap_fill = if ui.visuals().dark_mode {
+            Color32::from_gray(0x2a)
+        } else {
+            Color32::from_rgb(0xd6, 0xd3, 0xce)
+        };
+        let gap_line = if ui.visuals().dark_mode {
+            Color32::from_gray(0x55)
+        } else {
+            Color32::from_rgb(0xa8, 0xa3, 0x9b)
+        };
         let out = area.show_viewport(&mut scroll_ui, |ui, viewport| {
             view = (viewport.min.y, viewport.max.y);
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(2.0 * col + GAP, total), Sense::hover());
             let painter = ui.painter_at(rect);
+            for (side, ps) in [&pages.left, &pages.right].into_iter().enumerate() {
+                if ps.laid.is_none() {
+                    let x = if side == 0 { 0.0 } else { col + GAP };
+                    painter.text(
+                        rect.min + Vec2::new(x + 8.0 + page_w / 2.0, 60.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Le document n'existe pas dans cette version.",
+                        egui::FontId::proportional(14.0),
+                        Color32::GRAY,
+                    );
+                }
+            }
             for i in 0..rows {
                 let top = row_top[i];
                 if top + row_h[i] < viewport.min.y - MARGIN || top > viewport.max.y + MARGIN {
                     continue;
                 }
                 let on_screen = top + row_h[i] >= viewport.min.y && top <= viewport.max.y;
-                for side in 0..2u8 {
-                    let (ps, hs, p) = if side == 0 {
-                        (&pages.left, &hl, pairs[i].0)
-                    } else {
-                        (&pages.right, &hr, pairs[i].1)
-                    };
+                for side in 0..2usize {
+                    let ps = if side == 0 { &pages.left } else { &pages.right };
+                    let Some(laid) = &ps.laid else { continue };
                     let x = if side == 0 { 0.0 } else { col + GAP };
                     let origin = rect.min + Vec2::new(x + 8.0, top);
-                    match (p.and_then(|p| hs.get(p).map(|h| (p, *h))), &ps.laid) {
-                        (Some((p, h)), Some(laid)) => {
-                            let r = egui::Rect::from_min_size(origin, Vec2::new(page_w, h));
-                            self.page(&painter, r, side, p, ps, laid, px, on_screen, &mut acc);
+                    let (strips, used) = &geo[i][side];
+                    for (st, dy, h) in strips {
+                        let r = egui::Rect::from_min_size(
+                            origin + Vec2::new(0.0, *dy),
+                            Vec2::new(page_w, *h),
+                        );
+                        let ph = size[side].get(st.page).map_or(1.0, |s| s.1.max(1.0));
+                        let uv = egui::Rect::from_min_max(
+                            egui::pos2(0.0, st.y0 / ph),
+                            egui::pos2(1.0, st.y1 / ph),
+                        );
+                        match self.texture(side as u8, st.page, laid, px, on_screen, &mut acc) {
+                            Some(tex) => {
+                                painter.image(tex, r, uv, Color32::WHITE);
+                            }
+                            None => {
+                                painter.rect_filled(r, 0.0, Color32::WHITE);
+                            }
                         }
-                        (None, Some(_)) => {
-                            // La page n'existe que de l'autre côté : un emplacement vide le dit.
-                            let r = egui::Rect::from_min_size(
-                                origin,
-                                Vec2::new(page_w, row_h[i].min(260.0)),
-                            );
-                            let c = if side == 0 { GREEN } else { RED };
-                            painter.rect(
-                                r,
-                                6.0,
-                                c.gamma_multiply(0.06),
-                                Stroke::new(1.5, c.gamma_multiply(0.6)),
-                                StrokeKind::Inside,
-                            );
-                            painter.text(
-                                r.center(),
-                                egui::Align2::CENTER_CENTER,
-                                if side == 0 {
-                                    "Page ajoutée →"
-                                } else {
-                                    "← Page retirée"
-                                },
-                                egui::FontId::proportional(15.0),
-                                c,
-                            );
-                        }
-                        _ if i == 0 => {
-                            painter.text(
-                                origin + Vec2::new(page_w / 2.0, 60.0),
-                                egui::Align2::CENTER_CENTER,
-                                "Le document n'existe pas dans cette version.",
-                                egui::FontId::proportional(14.0),
-                                Color32::GRAY,
-                            );
-                        }
-                        _ => {}
+                    }
+                    // Ce côté est plus court : le document y est « ouvert » (zone grise et
+                    // bords en vaguelette), pour que la suite reste en face.
+                    let missing = row_h[i] - used;
+                    if missing > PAGE_GAP + 0.5 {
+                        let r = egui::Rect::from_min_size(
+                            origin + Vec2::new(0.0, *used),
+                            Vec2::new(page_w, missing),
+                        );
+                        torn(&painter, r, gap_fill, gap_line);
                     }
                 }
             }
@@ -330,20 +342,16 @@ impl PageView {
             ),
         );
         painter.rect_filled(thumb, 3.0, vis.widgets.inactive.bg_fill);
-        for side in 0..2u8 {
-            let c = if side == 0 { RED } else { GREEN };
-            let half = ruler_rect.width() / 2.0;
-            for p in 0..rows {
-                let alone = if side == 0 {
-                    pairs[p].0.is_some() && pairs[p].1.is_none()
-                } else {
-                    pairs[p].1.is_some() && pairs[p].0.is_none()
-                };
-                if !row_side_changed(p, side) && !alone {
+        let half = ruler_rect.width() / 2.0;
+        for &(a, b) in &hunks {
+            let y0 = ruler_rect.min.y + row_top[a] * scale;
+            let y1 = (ruler_rect.min.y + row_top[b] * scale).max(y0 + 3.0);
+            for side in 0..2usize {
+                let has = geo[a..b].iter().any(|g| !g[side].0.is_empty());
+                if !has {
                     continue;
                 }
-                let y0 = ruler_rect.min.y + row_top[p] * scale;
-                let y1 = (ruler_rect.min.y + (row_top[p] + row_h[p]) * scale).max(y0 + 3.0);
+                let c = if side == 0 { RED } else { GREEN };
                 let x0 = ruler_rect.min.x + side as f32 * half;
                 painter.rect_filled(
                     egui::Rect::from_min_max(
@@ -375,15 +383,16 @@ impl PageView {
         // Le changement affiché suit le défilement.
         if n > 0 && self.scroll_to == [None, None] {
             let mid = (view.0 + view.1) / 2.0;
-            if let Some(k) = rows_changed
+            if let Some(k) = hunks
                 .iter()
-                .position(|&r| row_top[r] <= mid && mid < row_top[r + 1])
+                .position(|&(a, b)| row_top[a] - 200.0 <= mid && mid < row_top[b] + 200.0)
             {
                 self.change = k;
             }
         }
 
         // Petit document : tous les aperçus sont préparés d'avance, on ne voit jamais de page blanche.
+        let (hl, hr) = (size[0].clone(), size[1].clone());
         let all = hl.len() + hr.len();
         if all <= KEEP_THUMBS {
             for (side, ps, n) in [(0u8, &pages.left, hl.len()), (1u8, &pages.right, hr.len())] {
@@ -436,22 +445,20 @@ impl PageView {
         self.pages = Some(pages);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn page(
+    /// L'image d'une page à afficher tout de suite : la nette, sinon l'ancienne nette (autre
+    /// largeur ou comparaison précédente), sinon l'aperçu. Demande au passage ce qui manque.
+    fn texture(
         &self,
-        painter: &egui::Painter,
-        r: egui::Rect,
         side: u8,
-        i: usize,
-        ps: &PagesSide,
+        page: usize,
         laid: &Arc<Laid>,
         px: u32,
         on_screen: bool,
         acc: &mut Frame,
-    ) {
+    ) -> Option<egui::TextureId> {
         let key = PageKey {
             side,
-            page: i,
+            page,
             width: px,
             generation: self.generation,
         };
@@ -461,57 +468,34 @@ impl PageView {
         };
         acc.visible.insert(key);
         acc.visible.insert(thumb);
-        let w = laid.page_size(i).0.max(1.0);
-        painter.rect_filled(
-            r.translate(Vec2::new(0.0, 2.0)).expand(1.0),
-            4.0,
-            Color32::from_black_alpha(30),
-        );
         if let Some(tex) = self.textures.get(&key) {
-            painter.image(
-                tex.id(),
-                r,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            // En attendant l'image nette : l'ancienne image nette (autre largeur), sinon
-            // l'aperçu, sinon une page blanche. Jamais de retour en arrière visible.
-            let older = self
-                .textures
-                .iter()
-                .find(|(k, _)| {
-                    k.width != THUMB && (k.side, k.page, k.generation) == (side, i, self.generation)
-                })
-                .map(|(_, t)| t);
-            if let Some(tex) = older
-                .or_else(|| self.previous.get(&(side, i)))
-                .or_else(|| self.textures.get(&thumb))
-            {
-                painter.image(
-                    tex.id(),
-                    r,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                painter.rect_filled(r, 2.0, Color32::WHITE);
-                if !self.pending.contains(&thumb) {
-                    let prio = if on_screen { 1 } else { 2 };
-                    acc.wanted
-                        .push((thumb, laid.clone(), THUMB as f32 / w, prio));
-                }
-            }
-            if !self.pending.contains(&key) {
-                // À l'écran, l'image nette passe avant l'aperçu : pas de flou qui clignote.
-                let prio = if on_screen { 0 } else { 3 };
-                acc.wanted.push((key, laid.clone(), px as f32 / w, prio));
-            }
+            return Some(tex.id());
         }
-        if ps.changed.contains(&i) {
-            let c = if side == 0 { RED } else { GREEN };
-            painter.rect_stroke(r, 2.0, Stroke::new(2.0, c), StrokeKind::Outside);
+        let w = laid.page_size(page).0.max(1.0);
+        if !self.pending.contains(&key) && !acc.wanted.iter().any(|(k, ..)| *k == key) {
+            // À l'écran, l'image nette passe avant l'aperçu : pas de flou qui clignote.
+            let prio = if on_screen { 0 } else { 3 };
+            acc.wanted.push((key, laid.clone(), px as f32 / w, prio));
         }
+        let older = self
+            .textures
+            .iter()
+            .find(|(k, _)| {
+                k.width != THUMB && (k.side, k.page, k.generation) == (side, page, self.generation)
+            })
+            .map(|(_, t)| t);
+        if let Some(t) = older
+            .or_else(|| self.previous.get(&(side, page)))
+            .or_else(|| self.textures.get(&thumb))
+        {
+            return Some(t.id());
+        }
+        if !self.pending.contains(&thumb) && !acc.wanted.iter().any(|(k, ..)| *k == thumb) {
+            let prio = if on_screen { 1 } else { 2 };
+            acc.wanted
+                .push((thumb, laid.clone(), THUMB as f32 / w, prio));
+        }
+        None
     }
 }
 
@@ -519,6 +503,31 @@ pub const RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
 pub const GREEN: Color32 = Color32::from_rgb(0x16, 0xa3, 0x4a);
 /// Largeur de la règle des changements, à droite.
 const RULER: f32 = 14.0;
+/// Un côté d'une rangée : ses morceaux (morceau, décalage, hauteur) et la hauteur occupée.
+type SideGeo = (Vec<(jobs::Strip, f32, f32)>, f32);
+
+/// Espace entre deux pages d'un même côté.
+const PAGE_GAP: f32 = 14.0;
+
+/// Une zone où le document est « ouvert » : gris, bords haut et bas en vaguelette.
+fn torn(painter: &egui::Painter, r: egui::Rect, fill: Color32, line: Color32) {
+    painter.rect_filled(r.shrink2(Vec2::new(0.0, 3.0)), 0.0, fill);
+    let wave = |y: f32, dir: f32| -> Vec<egui::Pos2> {
+        let mut pts = Vec::new();
+        let mut x = r.min.x;
+        let mut up = true;
+        while x <= r.max.x {
+            pts.push(egui::pos2(x, y + if up { 0.0 } else { 4.0 * dir }));
+            up = !up;
+            x += 6.0;
+        }
+        pts.push(egui::pos2(r.max.x, y));
+        pts
+    };
+    let stroke = Stroke::new(1.2, line);
+    painter.add(egui::Shape::line(wave(r.min.y + 3.0, 1.0), stroke));
+    painter.add(egui::Shape::line(wave(r.max.y - 3.0, -1.0), stroke));
+}
 
 /// Ce qu'une image de l'affichage a vu : pages visibles et pages à rendre.
 #[derive(Default)]
