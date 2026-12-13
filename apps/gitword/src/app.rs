@@ -1327,11 +1327,31 @@ impl App {
 
         // Barre compacte : Pages / Texte, le résumé, la navigation et le choix des versions.
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.text_mode, false, "Pages");
-            ui.selectable_value(&mut self.text_mode, true, "Texte");
+            // Trois façons de voir : tout à la suite, pages entières, texte seul.
+            let mut mode = if self.text_mode {
+                2
+            } else if self.pages.continuous {
+                0
+            } else {
+                1
+            };
+            ui.selectable_value(&mut mode, 0, "Continu");
+            ui.selectable_value(&mut mode, 1, "Pages");
+            ui.selectable_value(&mut mode, 2, "Texte");
+            self.text_mode = mode == 2;
+            if mode < 2 && self.pages.continuous != (mode == 0) {
+                self.pages.continuous = mode == 0;
+                self.pages.go_to_current();
+            }
             if let Some(s) = &summary {
                 ui.separator();
-                ui.label(RichText::new(s).strong());
+                // Le résumé se coupe (« … ») plutôt que de passer sous les boutons de droite.
+                let room = (ui.available_width() - 500.0).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(egui::Label::new(RichText::new(s).strong()).truncate())
+                        .on_hover_text(s.as_str());
+                });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let arrow = if self.versions_open { "⏶" } else { "⏷" };

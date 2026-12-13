@@ -300,8 +300,10 @@ pub struct PagesResult {
     pub rel: String,
     pub left: PagesSide,
     pub right: PagesSide,
-    /// Rangées affichées : les passages de gauche et de droite mis en face.
+    /// Affichage « continu » : les passages de gauche et de droite mis en face.
     pub rows: Vec<AlignedRow>,
+    /// Affichage « pages » : les pages entières qui se correspondent, en face.
+    pub page_rows: Vec<AlignedRow>,
 }
 
 /// Un morceau de page : de `y0` à `y1` (en points) de la page `page`.
@@ -320,6 +322,95 @@ pub struct AlignedRow {
     pub right: Vec<Strip>,
     /// Les deux côtés diffèrent ici.
     pub changed: bool,
+}
+
+/// Met en face les pages qui se correspondent, d'après les paragraphes qu'elles partagent.
+/// Une page ajoutée ou retirée reste seule sur sa rangée, au lieu de décaler toute la suite.
+pub fn align_pages(a: &[Vec<u64>], b: &[Vec<u64>]) -> Vec<(Option<usize>, Option<usize>)> {
+    let (n, m) = (a.len(), b.len());
+    let sim = |i: usize, j: usize| -> f32 {
+        let (x, y) = (&a[i], &b[j]);
+        if x.is_empty() && y.is_empty() {
+            return 0.35; // pages d'images seules : on les met en face si rien ne s'y oppose
+        }
+        let common = x.iter().filter(|h| y.binary_search(h).is_ok()).count();
+        common as f32 / x.len().max(y.len()) as f32
+    };
+    // Meilleur appariement dans l'ordre (comme un diff), sans croisements.
+    let mut best = vec![vec![0.0f32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            let s = sim(i, j);
+            let pair = if s >= 0.25 {
+                best[i + 1][j + 1] + s
+            } else {
+                f32::MIN
+            };
+            best[i][j] = pair.max(best[i + 1][j]).max(best[i][j + 1]);
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut rows = Vec::with_capacity(n.max(m));
+    while i < n && j < m {
+        let s = sim(i, j);
+        if s >= 0.25 && best[i][j] == best[i + 1][j + 1] + s {
+            rows.push((Some(i), Some(j)));
+            i += 1;
+            j += 1;
+        } else if best[i][j] == best[i + 1][j] {
+            rows.push((Some(i), None));
+            i += 1;
+        } else {
+            rows.push((None, Some(j)));
+            j += 1;
+        }
+    }
+    rows.extend((i..n).map(|i| (Some(i), None)));
+    rows.extend((j..m).map(|j| (None, Some(j))));
+    // Deux pages seules qui se suivent (une retirée, une ajoutée) : on les met côte à côte.
+    let mut out: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(rows.len());
+    for r in rows {
+        match (out.last_mut(), r) {
+            (Some(last @ (Some(_), None)), (None, Some(j))) => last.1 = Some(j),
+            (Some(last @ (None, Some(_))), (Some(i), None)) => last.0 = Some(i),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// Les pages entières mises en face (affichage « pages ») ; une page est « changée » si un
+/// passage changé y figure.
+fn whole_pages(left: &PagesSide, right: &PagesSide, rows: &[AlignedRow]) -> Vec<AlignedRow> {
+    let keys = |p: &PagesSide| p.laid.as_ref().map(|l| l.page_keys()).unwrap_or_default();
+    let mut changed = [
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    ];
+    for r in rows.iter().filter(|r| r.changed) {
+        changed[0].extend(r.left.iter().map(|s| s.page));
+        changed[1].extend(r.right.iter().map(|s| s.page));
+    }
+    let whole = |p: &PagesSide, i: Option<usize>| -> Vec<Strip> {
+        match (i, &p.laid) {
+            (Some(i), Some(l)) => vec![Strip {
+                page: i,
+                y0: 0.0,
+                y1: l.page_size(i).1,
+            }],
+            _ => Vec::new(),
+        }
+    };
+    align_pages(&keys(left), &keys(right))
+        .into_iter()
+        .map(|(a, b)| AlignedRow {
+            left: whole(left, a),
+            right: whole(right, b),
+            changed: a.is_none_or(|a| changed[0].contains(&a))
+                || b.is_none_or(|b| changed[1].contains(&b))
+                || a.is_none() != b.is_none(),
+        })
+        .collect()
 }
 
 /// Les blocs d'un côté, dans l'ordre : empreinte et morceaux de pages.
@@ -523,11 +614,13 @@ pub fn diff(
             (Ok(left), Ok(right)) => {
                 let blocks = |p: &PagesSide| p.laid.as_deref().map(blocks_of).unwrap_or_default();
                 let rows = align_blocks(&blocks(&left), &blocks(&right));
+                let page_rows = whole_pages(&left, &right, &rows);
                 Ok(PagesResult {
                     rel,
                     left,
                     right,
                     rows,
+                    page_rows,
                 })
             }
             (Err(e), _) | (_, Err(e)) => Err(e),

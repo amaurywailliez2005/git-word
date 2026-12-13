@@ -38,6 +38,8 @@ pub struct PageView {
     /// Images de la comparaison précédente du même document, affichées en attendant les
     /// nouvelles (quand Word enregistre) : la page ne repasse jamais par le blanc.
     previous: HashMap<(u8, usize), TextureHandle>,
+    /// Affichage « continu » (tout à la suite) plutôt que par pages entières.
+    pub continuous: bool,
     /// Nombre de changements vus à la dernière image (pour la navigation dans l'en-tête).
     count: usize,
 }
@@ -55,6 +57,7 @@ impl Default for PageView {
             change: 0,
             scroll_to: [None, None],
             count: 0,
+            continuous: true,
             previous: HashMap::new(),
         }
     }
@@ -131,6 +134,11 @@ impl PageView {
         self.pages.as_ref().is_some_and(|p| p.rel == rel)
     }
 
+    /// Après un changement d'affichage : revient au changement en cours.
+    pub fn go_to_current(&mut self) {
+        self.go_to_change(self.change);
+    }
+
     fn go_to_change(&mut self, k: usize) {
         self.change = k;
         // L'offset réel dépend de la largeur : on le calcule à l'affichage.
@@ -182,23 +190,31 @@ impl PageView {
         let k = |side: usize, page: usize| -> f32 {
             size[side].get(page).map_or(1.0, |s| page_w / s.0.max(1.0))
         };
-        let rows = pages.rows.len();
+        // « Continu » : tout à la suite ; « pages » : les pages entières en face.
+        let source = if self.continuous {
+            &pages.rows
+        } else {
+            &pages.page_rows
+        };
+        let page_gap = if self.continuous { 0.0 } else { PAGE_GAP };
+        let rows = source.len();
         // Pour chaque rangée et chaque côté : les morceaux (morceau, décalage, hauteur) et la
         // hauteur occupée. Un changement de page laisse un petit espace, comme entre deux pages.
         let mut geo: Vec<[SideGeo; 2]> = Vec::with_capacity(rows);
         let mut row_h = Vec::with_capacity(rows);
         let mut prev: [Option<usize>; 2] = [None, None];
-        for row in &pages.rows {
+        for row in source {
             let mut sides: [SideGeo; 2] = Default::default();
             for (side, strips) in [&row.left, &row.right].into_iter().enumerate() {
                 let mut y = 0.0;
                 for st in strips {
-                    if prev[side].is_some_and(|p| p != st.page) {
-                        y += PAGE_GAP;
+                    let new_page = prev[side].is_some_and(|p| p != st.page);
+                    if new_page {
+                        y += page_gap;
                     }
                     prev[side] = Some(st.page);
                     let h = (st.y1 - st.y0) * k(side, st.page);
-                    sides[side].0.push((*st, y, h));
+                    sides[side].0.push((*st, y, h, new_page));
                     y += h;
                 }
                 sides[side].1 = y;
@@ -208,7 +224,7 @@ impl PageView {
         }
         // Les changements : chaque suite de rangées changées compte pour un.
         let mut hunks: Vec<(usize, usize)> = Vec::new();
-        for (i, row) in pages.rows.iter().enumerate() {
+        for (i, row) in source.iter().enumerate() {
             if !row.changed {
                 continue;
             }
@@ -295,7 +311,7 @@ impl PageView {
                     let x = if side == 0 { 0.0 } else { col + GAP };
                     let origin = rect.min + Vec2::new(x + 8.0, top);
                     let (strips, used) = &geo[i][side];
-                    for (st, dy, h) in strips {
+                    for (st, dy, h, new_page) in strips {
                         let r = egui::Rect::from_min_size(
                             origin + Vec2::new(0.0, *dy),
                             Vec2::new(page_w, *h),
@@ -313,16 +329,32 @@ impl PageView {
                                 painter.rect_filled(r, 0.0, Color32::WHITE);
                             }
                         }
+                        // En continu, un saut de page n'est qu'un fin pointillé.
+                        if *new_page && self.continuous {
+                            let y = r.min.y;
+                            let mut x = r.min.x + 24.0;
+                            while x < r.max.x - 24.0 {
+                                painter.hline(
+                                    x..=(x + 3.0),
+                                    y,
+                                    Stroke::new(1.0, Color32::from_gray(0xc8)),
+                                );
+                                x += 7.0;
+                            }
+                        }
                     }
                     // Ce côté est plus court : le document y est « ouvert » (zone grise et
                     // bords en vaguelette), pour que la suite reste en face.
                     let missing = row_h[i] - used;
-                    if missing > PAGE_GAP + 0.5 {
-                        let r = egui::Rect::from_min_size(
-                            origin + Vec2::new(0.0, *used),
-                            Vec2::new(page_w, missing),
-                        );
+                    let r = egui::Rect::from_min_size(
+                        origin + Vec2::new(0.0, *used),
+                        Vec2::new(page_w, missing),
+                    );
+                    if missing > page_gap + 16.0 {
                         torn(&painter, r, gap_fill, gap_line);
+                    } else if self.continuous && missing > 0.0 {
+                        // Petit écart (saut de page à un autre endroit) : la page continue.
+                        painter.rect_filled(r, 0.0, Color32::WHITE);
                     }
                 }
             }
@@ -504,7 +536,7 @@ pub const GREEN: Color32 = Color32::from_rgb(0x16, 0xa3, 0x4a);
 /// Largeur de la règle des changements, à droite.
 const RULER: f32 = 14.0;
 /// Un côté d'une rangée : ses morceaux (morceau, décalage, hauteur) et la hauteur occupée.
-type SideGeo = (Vec<(jobs::Strip, f32, f32)>, f32);
+type SideGeo = (Vec<(jobs::Strip, f32, f32, bool)>, f32);
 
 /// Espace entre deux pages d'un même côté.
 const PAGE_GAP: f32 = 14.0;
