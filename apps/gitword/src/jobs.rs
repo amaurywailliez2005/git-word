@@ -472,12 +472,21 @@ pub fn render_page(
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         // La conversion se fait ici, pas dans l'interface : l'image arrive prête à afficher.
+        let t = std::time::Instant::now();
         let img = laid.render(page, scale).map(|img| {
             egui::ColorImage::from_rgba_unmultiplied(
                 [img.width as usize, img.height as usize],
                 &img.rgba,
             )
         });
+        if std::env::var_os("GITWORD_DEBUG").is_some() {
+            eprintln!(
+                "rendu page {} à {} px : {} ms",
+                page + 1,
+                key.width,
+                t.elapsed().as_millis()
+            );
+        }
         let _ = tx.send((key, img));
         ctx.request_repaint();
     });

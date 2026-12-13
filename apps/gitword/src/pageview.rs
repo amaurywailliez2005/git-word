@@ -14,13 +14,13 @@ use crate::jobs::{self, PageKey, PagesResult, PagesSide};
 
 const GAP: f32 = 12.0;
 /// Images nettes gardées en mémoire au plus.
-const KEEP: usize = 24;
+const KEEP: usize = 60;
 /// Aperçus flous gardés en mémoire au plus.
 const KEEP_THUMBS: usize = 200;
 /// Largeur des aperçus flous, affichés tout de suite en attendant l'image nette.
 const THUMB: u32 = 240;
 /// Rendus en cours au plus : le reste attend, l'interface reste fluide.
-const MAX_INFLIGHT: usize = 3;
+const MAX_INFLIGHT: usize = 4;
 /// Marge (en points) préparée au-dessus et au-dessous de l'écran.
 const MARGIN: f32 = 900.0;
 
@@ -35,6 +35,9 @@ pub struct PageView {
     change: usize,
     /// Défilement demandé : [aller au changement `change`, aller à cette hauteur].
     scroll_to: [Option<f32>; 2],
+    /// Images de la comparaison précédente du même document, affichées en attendant les
+    /// nouvelles (quand Word enregistre) : la page ne repasse jamais par le blanc.
+    previous: HashMap<(u8, usize), TextureHandle>,
     /// Nombre de changements vus à la dernière image (pour la navigation dans l'en-tête).
     count: usize,
 }
@@ -52,6 +55,7 @@ impl Default for PageView {
             change: 0,
             scroll_to: [None, None],
             count: 0,
+            previous: HashMap::new(),
         }
     }
 }
@@ -66,6 +70,7 @@ impl PageView {
         self.change = 0;
         self.scroll_to = [None, None];
         self.count = 0;
+        self.previous.clear();
     }
 
     /// Navigation compacte « ◀ 2/5 ▶ » entre les changements, placée dans l'en-tête.
@@ -90,10 +95,28 @@ impl PageView {
     }
 
     pub fn set(&mut self, pages: PagesResult) {
+        let same_doc = self.pages.as_ref().is_some_and(|p| p.rel == pages.rel);
+        let keep_place = same_doc.then_some(self.change);
+        // Même document : on garde les anciennes images nettes comme remplaçantes.
+        let mut previous = std::mem::take(&mut self.previous);
+        if same_doc {
+            for (k, t) in self.textures.drain() {
+                if k.width != THUMB {
+                    previous.insert((k.side, k.page), t);
+                }
+            }
+        } else {
+            previous.clear();
+        }
         self.clear();
+        self.previous = previous;
         self.pages = Some(pages);
-        // On se place d'emblée sur le premier changement.
-        self.go_to_change(0);
+        match keep_place {
+            // Le document vient d'être enregistré dans Word : on reste où on était.
+            Some(change) => self.change = change,
+            // On se place d'emblée sur le premier changement.
+            None => self.go_to_change(0),
+        }
     }
 
     /// La version de droite, mise en page avec ses changements surlignés (pour le PDF de relecture).
@@ -127,6 +150,16 @@ impl PageView {
                     image,
                     egui::TextureOptions::LINEAR,
                 );
+                // Une image nette remplace l'ancienne de la même page (autre largeur).
+                if key.width != THUMB {
+                    self.previous.remove(&(key.side, key.page));
+                    self.textures.retain(|k, _| {
+                        k.width == THUMB
+                            || k.width == key.width
+                            || (k.side, k.page, k.generation)
+                                != (key.side, key.page, key.generation)
+                    });
+                }
                 self.textures.insert(key, tex);
             }
         }
@@ -195,7 +228,8 @@ impl PageView {
         self.count = n;
 
         let ppp = ui.ctx().pixels_per_point();
-        let px = (((page_w * ppp) / 64.0).ceil() * 64.0).clamp(256.0, 1600.0) as u32;
+        // Par paliers de 256 px : un petit changement de largeur ne refait pas toutes les images.
+        let px = (((page_w * ppp) / 256.0).ceil() * 256.0).clamp(512.0, 1792.0) as u32;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("pages-liees")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -349,6 +383,35 @@ impl PageView {
             }
         }
 
+        // Petit document : tous les aperçus sont préparés d'avance, on ne voit jamais de page blanche.
+        let all = hl.len() + hr.len();
+        if all <= KEEP_THUMBS {
+            for (side, ps, n) in [(0u8, &pages.left, hl.len()), (1u8, &pages.right, hr.len())] {
+                let Some(laid) = &ps.laid else { continue };
+                for page in 0..n {
+                    let key = PageKey {
+                        side,
+                        page,
+                        width: THUMB,
+                        generation: self.generation,
+                    };
+                    let w = laid.page_size(page).0.max(1.0);
+                    acc.visible.insert(key);
+                    if !self.textures.contains_key(&key) && !self.pending.contains(&key) {
+                        acc.wanted.push((key, laid.clone(), THUMB as f32 / w, 4));
+                    }
+                    // Document court : les images nettes aussi, pour défiler sans attendre.
+                    if all <= KEEP {
+                        let sharp = PageKey { width: px, ..key };
+                        acc.visible.insert(sharp);
+                        if !self.textures.contains_key(&sharp) && !self.pending.contains(&sharp) {
+                            acc.wanted.push((sharp, laid.clone(), px as f32 / w, 5));
+                        }
+                    }
+                }
+            }
+        }
+
         // Mémoire : on jette les images loin de l'écran (les nettes d'abord, les aperçus plus tard).
         let sharp = self.textures.keys().filter(|k| k.width != THUMB).count();
         if sharp > KEEP {
@@ -412,8 +475,19 @@ impl PageView {
                 Color32::WHITE,
             );
         } else {
-            // En attendant l'image nette : l'aperçu flou, sinon une page blanche.
-            if let Some(tex) = self.textures.get(&thumb) {
+            // En attendant l'image nette : l'ancienne image nette (autre largeur), sinon
+            // l'aperçu, sinon une page blanche. Jamais de retour en arrière visible.
+            let older = self
+                .textures
+                .iter()
+                .find(|(k, _)| {
+                    k.width != THUMB && (k.side, k.page, k.generation) == (side, i, self.generation)
+                })
+                .map(|(_, t)| t);
+            if let Some(tex) = older
+                .or_else(|| self.previous.get(&(side, i)))
+                .or_else(|| self.textures.get(&thumb))
+            {
                 painter.image(
                     tex.id(),
                     r,
@@ -423,13 +497,14 @@ impl PageView {
             } else {
                 painter.rect_filled(r, 2.0, Color32::WHITE);
                 if !self.pending.contains(&thumb) {
-                    let prio = if on_screen { 0 } else { 2 };
+                    let prio = if on_screen { 1 } else { 2 };
                     acc.wanted
                         .push((thumb, laid.clone(), THUMB as f32 / w, prio));
                 }
             }
             if !self.pending.contains(&key) {
-                let prio = if on_screen { 1 } else { 3 };
+                // À l'écran, l'image nette passe avant l'aperçu : pas de flou qui clignote.
+                let prio = if on_screen { 0 } else { 3 };
                 acc.wanted.push((key, laid.clone(), px as f32 / w, prio));
             }
         }

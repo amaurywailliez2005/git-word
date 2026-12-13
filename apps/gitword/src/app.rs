@@ -52,7 +52,6 @@ pub struct App {
     /// Un seul document affiché (ouvert avec « Ouvrir un document… »).
     only: Option<String>,
     /// Mode avancé : nom, commentaire, liste complète, recherche, corbeille.
-    advanced: bool,
     left: Option<Side>,
     right: Option<Side>,
     diff_job: Option<Job>,
@@ -65,11 +64,16 @@ pub struct App {
     pages_error: Option<String>,
     /// Vrai : comparaison du texte seul ; faux : les pages.
     text_mode: bool,
+    /// Les versions comparées ont été choisies par Git Word (pas par l'utilisateur) : elles
+    /// suivent l'état du document (dernière version ↔ maintenant dès qu'il est modifié).
+    auto_sides: bool,
     /// Ligne du choix des versions dépliée dans l'en-tête de comparaison.
     versions_open: bool,
 
     save_name: String,
     save_comment: String,
+    /// Sauvegarde qui attend le résumé automatique des changements (son nom).
+    save_after_summary: Option<String>,
     tag_dialog: Option<TagDialog>,
     restore_dialog: Option<RestoreDialog>,
     rename_dialog: Option<RenameDialog>,
@@ -117,9 +121,6 @@ impl App {
             light: crate::home::config_dir()
                 .and_then(|d| std::fs::read_to_string(d.join("theme.txt")).ok())
                 .is_some_and(|t| t.trim() == "clair"),
-            advanced: crate::home::config_dir()
-                .and_then(|d| std::fs::read_to_string(d.join("mode.txt")).ok())
-                .is_some_and(|t| t.trim() == "avance"),
             ..Default::default()
         }
     }
@@ -218,7 +219,12 @@ impl App {
                     }
                     Msg::Summary(text) => {
                         self.job = None;
-                        if self.save_comment.trim().is_empty() {
+                        if let (Some(name), Some(f)) =
+                            (self.save_after_summary.take(), self.folder.clone())
+                        {
+                            // Le commentaire de la version dit tout seul ce qui a changé.
+                            self.job = Some(jobs::save(ctx, f, name, text, None));
+                        } else if self.save_comment.trim().is_empty() {
                             self.save_comment = text;
                         } else {
                             self.save_comment = format!("{}\n{text}", self.save_comment.trim_end());
@@ -335,17 +341,23 @@ impl App {
         self.selected = Some(rel);
         self.left = Some(l);
         self.right = Some(r);
+        self.auto_sides = true;
         self.start_diff(ctx);
     }
 
     fn start_diff(&mut self, ctx: &egui::Context) {
+        self.pages.clear();
+        self.refresh_diff(ctx);
+    }
+
+    /// Recalcule la comparaison en laissant l'ancienne à l'écran jusqu'à l'arrivée de la nouvelle.
+    fn refresh_diff(&mut self, ctx: &egui::Context) {
         let (Some(folder), Some(rel), Some(l), Some(r)) =
             (&self.folder, &self.selected, self.left, self.right)
         else {
             return;
         };
         self.diff_stamp = stamp(&folder.join(rel));
-        self.pages.clear();
         self.pages_error = None;
         self.diff_job = Some(jobs::diff(
             ctx,
@@ -362,16 +374,18 @@ impl App {
         let (Some(folder), Some(rel)) = (&self.folder, self.selected.clone()) else {
             return;
         };
-        if self.left.is_none() || self.right.is_none() {
-            let (l, r) = self.default_sides(&rel);
+        let (l, r) = self.default_sides(&rel);
+        let auto_changed = self.auto_sides && (self.left, self.right) != (Some(l), Some(r));
+        if self.left.is_none() || self.right.is_none() || auto_changed {
             self.left = Some(l);
             self.right = Some(r);
+            self.auto_sides = true;
             self.start_diff(ctx);
             return;
         }
         let uses_now = self.left == Some(Side::Now) || self.right == Some(Side::Now);
         if uses_now && stamp(&folder.join(&rel)) != self.diff_stamp {
-            self.start_diff(ctx);
+            self.refresh_diff(ctx);
         }
     }
 
@@ -504,52 +518,6 @@ fn ago(secs: i64) -> String {
 }
 
 /// Bascule « Simple | Avancé ». Renvoie vrai si elle a changé.
-fn segmented(ui: &mut egui::Ui, advanced: &mut bool) -> bool {
-    let mut changed = false;
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::hover());
-    let v = ui.visuals();
-    ui.painter().rect(
-        rect,
-        8.0,
-        v.window_fill,
-        v.widgets.noninteractive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    let half = rect.width() / 2.0;
-    for (i, label) in ["Simple", "Avancé"].into_iter().enumerate() {
-        let on = *advanced == (i == 1);
-        let r = egui::Rect::from_min_size(
-            rect.min + Vec2::new(i as f32 * half, 0.0),
-            Vec2::new(half, rect.height()),
-        )
-        .shrink(3.0);
-        let resp = ui.interact(r, ui.make_persistent_id(("mode", i)), egui::Sense::click());
-        if on {
-            ui.painter().rect_filled(r, 6.0, ORANGE);
-        } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(r, 6.0, ORANGE.gamma_multiply(0.08));
-        }
-        ui.painter().text(
-            r.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::new(14.0, crate::theme::strong_family()),
-            if on {
-                Color32::WHITE
-            } else {
-                ui.visuals().weak_text_color()
-            },
-        );
-        if resp.clicked() && !on {
-            *advanced = i == 1;
-            changed = true;
-        }
-    }
-    changed
-}
-
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.18))
@@ -654,7 +622,6 @@ impl App {
             }
         }
 
-        self.rail(ui, &ctx);
         self.top_bar(ui, &ctx);
         self.status_bar(ui);
         if self.show_home || self.folder.is_none() {
@@ -707,162 +674,163 @@ impl App {
 }
 
 impl App {
-    /// Barre d'icônes à gauche : navigation et thème.
-    fn rail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use crate::icons::{Icon, rail_button};
-        let frame = egui::Frame::new()
-            .fill(ui.visuals().window_fill)
-            .inner_margin(egui::Margin::symmetric(4, 10))
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
-        egui::Panel::left("rail")
-            .exact_size(78.0)
-            .resizable(false)
-            .frame(frame)
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    logo(ui, 34.0);
-                });
-                ui.add_space(10.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                let home_on = self.show_home || self.folder.is_none();
-                if rail_button(ui, Icon::Home, "Accueil", ORANGE, home_on).clicked() {
-                    self.show_home = true;
-                }
-                if self.folder.is_some()
-                    && rail_button(
-                        ui,
-                        if self.only.is_some() {
-                            Icon::File
-                        } else {
-                            Icon::Folder
-                        },
-                        if self.only.is_some() {
-                            "Document"
-                        } else {
-                            "Dossier"
-                        },
-                        ORANGE,
-                        !home_on,
-                    )
-                    .clicked()
-                {
-                    self.show_home = false;
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let blue = Color32::from_rgb(0x25, 0x63, 0xeb);
-                let violet = Color32::from_rgb(0x7c, 0x3a, 0xed);
-                let r = rail_button(ui, Icon::Folder, "Ouvrir", blue, false);
-                let mut pick = 0;
-                egui::Popup::menu(&r).show(|ui| {
-                    if ui.button("Un document Word…").clicked() {
-                        pick = 1;
-                    }
-                    if ui.button("Un dossier entier…").clicked() {
-                        pick = 2;
-                    }
-                });
-                if pick == 1
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Word", &["docx"])
-                        .pick_file()
-                {
-                    self.open_document(ctx, path);
-                }
-                if pick == 2
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.open_folder(ctx, path);
-                }
-                let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
-                if tracked
-                    && !self.busy()
-                    && rail_button(ui, Icon::Tag, "Version", violet, self.tag_dialog.is_some())
-                        .clicked()
-                {
-                    self.tag_dialog = Some(TagDialog {
-                        text: next_tag(self.versions()),
-                    });
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    let (icon, label) = if self.light {
-                        (Icon::Moon, "Sombre")
-                    } else {
-                        (Icon::Sun, "Clair")
-                    };
-                    let amber = Color32::from_rgb(0xd9, 0x77, 0x06);
-                    if rail_button(ui, icon, label, amber, false).clicked() {
-                        self.light = !self.light;
-                        ctx.set_theme(if self.light {
-                            egui::Theme::Light
-                        } else {
-                            egui::Theme::Dark
-                        });
-                        if let Some(d) = crate::home::config_dir() {
-                            let _ = std::fs::create_dir_all(&d);
-                            let _ = std::fs::write(
-                                d.join("theme.txt"),
-                                if self.light { "clair" } else { "sombre" },
-                            );
-                        }
-                    }
-                });
-            });
+    /// Change de thème et s'en souvient.
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.light = !self.light;
+        ctx.set_theme(if self.light {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        });
+        if let Some(d) = crate::home::config_dir() {
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::write(
+                d.join("theme.txt"),
+                if self.light { "clair" } else { "sombre" },
+            );
+        }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    /// L'unique barre du haut : logo, document ouvert (un clic pour en ouvrir un autre),
+    /// mise à jour et thème.
+    fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::icons::Icon;
         let bar = egui::Frame::new()
             .fill(ui.visuals().window_fill)
-            .inner_margin(egui::Margin::symmetric(14, 0))
+            .inner_margin(egui::Margin::symmetric(12, 0))
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
         egui::Panel::top("barre")
-            .exact_size(52.0)
+            .exact_size(50.0)
             .frame(bar)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(crate::theme::strong("Git", 17.0));
-                    ui.label(crate::theme::strong("Word", 17.0).color(ORANGE));
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add_space(14.0);
-                    if let Some(folder) = &self.folder {
-                        // Pastille du dossier (ou du document) ouvert.
-                        let (icon, name) = match &self.only {
-                            Some(o) => (crate::icons::Icon::File, o.clone()),
-                            None => (
-                                crate::icons::Icon::Folder,
-                                folder
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| folder.display().to_string()),
-                            ),
-                        };
-                        egui::Frame::new()
-                            .fill(ORANGE.gamma_multiply(0.10))
-                            .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6)))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(
-                                        Vec2::splat(20.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    crate::icons::paint(
-                                        ui.painter(),
-                                        r.center(),
-                                        icon,
-                                        ORANGE,
-                                        Color32::TRANSPARENT,
-                                    );
-                                    ui.label(crate::theme::strong(name, 15.0).color(ORANGE_DARK));
-                                });
-                            })
-                            .response
-                            .on_hover_text(folder.display().to_string());
+                    let home = ui
+                        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                            ui.horizontal(|ui| {
+                                logo(ui, 26.0);
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(crate::theme::strong("Git", 17.0));
+                                ui.label(crate::theme::strong("Word", 17.0).color(ORANGE));
+                            });
+                        })
+                        .response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if home.clicked() {
+                        self.show_home = true;
                     }
+                    ui.add_space(16.0);
+
+                    // Pastille : le document (ou dossier) ouvert ; un clic ouvre le menu.
+                    let (icon, name) = match (&self.folder, &self.only) {
+                        (Some(_), Some(o)) => (Icon::File, o.clone()),
+                        (Some(f), None) => (
+                            Icon::Folder,
+                            f.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| f.display().to_string()),
+                        ),
+                        (None, _) => (Icon::Home, "Ouvrir…".to_string()),
+                    };
+                    let icon = if self.show_home { Icon::Home } else { icon };
+                    let on = self.folder.is_some() && !self.show_home;
+                    let chip = egui::Frame::new()
+                        .fill(if on {
+                            ORANGE.gamma_multiply(0.10)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                                crate::icons::paint(
+                                    ui.painter(),
+                                    r.center(),
+                                    icon,
+                                    ORANGE,
+                                    Color32::TRANSPARENT,
+                                );
+                                ui.label(crate::theme::strong(name, 15.0).color(ORANGE_DARK));
+                                ui.label(RichText::new("⏷").small().color(ORANGE_DARK));
+                            });
+                        })
+                        .response;
+                    let chip = ui
+                        .interact(
+                            chip.rect,
+                            ui.make_persistent_id("pastille"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let mut pick = 0;
+                    egui::Popup::menu(&chip).show(|ui| {
+                        if self.folder.is_some() && self.show_home {
+                            if ui.button("Revenir au document").clicked() {
+                                self.show_home = false;
+                            }
+                            ui.separator();
+                        }
+                        if ui.button("Ouvrir un document Word…").clicked() {
+                            pick = 1;
+                        }
+                        if ui.button("Ouvrir un dossier entier…").clicked() {
+                            pick = 2;
+                        }
+                        if ui.button("Tous mes dossiers").clicked() {
+                            self.show_home = true;
+                        }
+                        let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
+                        if tracked && !self.busy() {
+                            ui.separator();
+                            if ui
+                                .button("Marquer une version officielle (ex. 2.0)…")
+                                .clicked()
+                            {
+                                self.tag_dialog = Some(TagDialog {
+                                    text: next_tag(self.versions()),
+                                });
+                            }
+                        }
+                    });
+                    if pick == 1
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Word", &["docx"])
+                            .pick_file()
+                    {
+                        self.open_document(ctx, path);
+                    }
+                    if pick == 2
+                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.open_folder(ctx, path);
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                r,
+                                8.0,
+                                ui.visuals().widgets.hovered.weak_bg_fill,
+                            );
+                        }
+                        crate::icons::paint(
+                            ui.painter(),
+                            r.center(),
+                            if self.light { Icon::Moon } else { Icon::Sun },
+                            Color32::from_rgb(0xd9, 0x77, 0x06),
+                            ui.visuals().window_fill,
+                        );
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.toggle_theme(ctx);
+                        }
                         if self.updating.is_some() {
                             ui.spinner();
                             ui.label("Installation de la mise à jour…");
@@ -871,7 +839,7 @@ impl App {
                                 .add(
                                     egui::Button::new(
                                         crate::theme::strong(
-                                            format!("Mise à jour {} disponible", u.version),
+                                            format!("Mettre à jour ({})", u.version),
                                             14.0,
                                         )
                                         .color(Color32::WHITE),
@@ -887,224 +855,98 @@ impl App {
             });
     }
 
-    /// Barre d'état en bas : état des documents, tâche en cours, messages.
+    /// Barre du bas, discrète : tâche en cours et messages seulement.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::new()
             .fill(ui.visuals().window_fill)
-            .inner_margin(egui::Margin::symmetric(14, 5))
+            .inner_margin(egui::Margin::symmetric(14, 4))
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
         let green = Color32::from_rgb(0x16, 0xa3, 0x4a);
         let red = Color32::from_rgb(0xdc, 0x26, 0x26);
         egui::Panel::bottom("etat").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.0;
+                ui.spacing_mut().item_spacing.x = 14.0;
                 if let Some(job) = &self.job
                     && !job.silent
                 {
                     ui.spinner();
                     ui.label(&job.progress);
-                } else if let Some(state) = &self.state
-                    && !self.show_home
-                {
-                    let n = self.shown_changes();
-                    if !state.tracked {
-                        ui.label(RichText::new("Pas encore suivi").color(ORANGE_DARK));
-                    } else if n == 0 {
-                        ui.label(RichText::new("✔ Tout est sauvegardé").color(green));
-                    } else {
-                        ui.label(
-                            RichText::new(if self.only.is_some() {
-                                "● Modifié, pas encore enregistré".to_string()
-                            } else {
-                                format!("● {n} document(s) modifié(s)")
-                            })
-                            .color(ORANGE_DARK),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(format!("{} sauvegarde(s)", state.versions.len())).weak(),
-                    );
-                    ui.label(
-                        RichText::new(if self.watcher.is_some() {
-                            "Suit les changements de Word"
-                        } else {
-                            "Vérifie toutes les 5 s"
-                        })
-                        .weak(),
-                    );
                 }
                 if let Some((text, ok)) = &self.notice {
                     ui.label(RichText::new(text).color(if *ok { green } else { red }));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("Git Word {}", app_version())).weak());
+                    ui.label(
+                        RichText::new(format!("Git Word {}", app_version()))
+                            .small()
+                            .weak(),
+                    );
                 });
             });
         });
     }
 
+    /// Le panneau de gauche, façon Git : état, un gros bouton, puis l'historique.
     fn left_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut summary_request: Option<Job> = None;
         let side = egui::Frame::new()
             .fill(ui.visuals().window_fill)
             .inner_margin(egui::Margin::symmetric(14, 6))
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke);
         egui::Panel::left("gauche")
-            .default_size(340.0)
-            .min_size(280.0)
+            .default_size(300.0)
+            .min_size(240.0)
             .frame(side)
             .show(ui, |ui| {
                 ui.add_space(8.0);
                 let Some(state) = &self.state else { return };
                 let tracked = state.tracked;
-                let modified: Vec<String> = state
-                    .status
-                    .iter()
-                    .filter(|(r, s)| {
-                        **s != Status::Unchanged && self.only.as_ref().is_none_or(|o| o == *r)
-                    })
-                    .map(|(r, _)| r.clone())
-                    .collect();
-                let changes = modified.len();
+                let changes = self.shown_changes();
 
-                // Bascule Simple / Avancé.
-                if segmented(ui, &mut self.advanced)
-                    && let Some(d) = crate::home::config_dir()
-                {
-                    let _ = std::fs::create_dir_all(&d);
-                    let _ = std::fs::write(
-                        d.join("mode.txt"),
-                        if self.advanced { "avance" } else { "simple" },
-                    );
-                }
-                ui.label(
-                    RichText::new(if self.advanced {
-                        "Tu nommes et commentes chaque version."
-                    } else {
-                        "Un clic enregistre une version de tes documents."
-                    })
-                    .small()
-                    .weak(),
-                );
-                ui.add_space(6.0);
-
-                // Encadré d'état.
+                // État, sur une ligne.
                 let green = Color32::from_rgb(0x16, 0xa3, 0x4a);
-                let (tint, text) = if !tracked {
-                    (ORANGE, "Pas encore suivi.".to_string())
+                let (color, text) = if !tracked {
+                    (ORANGE_DARK, "Pas encore suivi".to_string())
                 } else if changes == 0 {
-                    (green, "Tout est à jour.".to_string())
+                    (green, "✔ Tout est enregistré".to_string())
                 } else if self.only.is_some() {
-                    (ORANGE, "Modifié depuis la dernière version.".to_string())
+                    (
+                        ORANGE_DARK,
+                        "● Modifié depuis la dernière version".to_string(),
+                    )
                 } else if changes == 1 {
-                    (ORANGE, "1 document modifié.".to_string())
+                    (ORANGE_DARK, "● 1 document modifié".to_string())
                 } else {
-                    (ORANGE, format!("{changes} documents modifiés."))
+                    (ORANGE_DARK, format!("● {changes} documents modifiés"))
                 };
-                let mut open_doc = None;
-                egui::Frame::new()
-                    .fill(tint.gamma_multiply(0.10))
-                    .stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.45)))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let name = match &self.only {
-                                Some(o) => o.clone(),
-                                None => self
-                                    .folder
-                                    .as_ref()
-                                    .and_then(|f| f.file_name())
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default(),
-                            };
-                            ui.add(egui::Label::new(RichText::new(name).small().weak()).truncate());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Label::new(RichText::new("↻ Actualiser").small())
-                                                .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.touched.store(1, Ordering::Relaxed);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(text).size(15.0));
-                        if self.only.is_none() && !self.advanced {
-                            for rel in modified.iter().take(6) {
-                                let name = rel.rsplit('/').next().unwrap_or(rel);
-                                if ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(format!("• {name}")).color(ORANGE_DARK),
-                                        )
-                                        .truncate()
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    open_doc = Some(rel.clone());
-                                }
-                            }
-                            if modified.len() > 6 {
-                                ui.label(
-                                    RichText::new(format!("… et {} autres", modified.len() - 6))
-                                        .small()
-                                        .weak(),
-                                );
-                            }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(text).color(color).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Label::new(RichText::new("↻").size(16.0))
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.touched.store(1, Ordering::Relaxed);
                         }
                     });
-                if let Some(rel) = open_doc {
-                    self.select(ctx, rel);
-                }
+                });
                 ui.add_space(8.0);
 
-                // Nom et commentaire, en mode avancé seulement.
-                if tracked && self.advanced {
-                    ui.add(
+                // Nom facultatif, puis le gros bouton.
+                let mut enter = false;
+                if tracked {
+                    let field = ui.add_enabled(
+                        changes > 0,
                         egui::TextEdit::singleline(&mut self.save_name)
-                            .hint_text("Nom de la version (ex. Nouveaux tarifs)")
+                            .hint_text("Nom de la version (facultatif)")
                             .desired_width(f32::INFINITY),
                     );
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.save_comment)
-                            .hint_text("Commentaire (facultatif)")
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui
-                        .add_enabled(
-                            changes > 0 && !self.busy(),
-                            egui::Button::new("Résumer les changements").small(),
-                        )
-                        .on_hover_text(
-                            "Écrit dans le commentaire ce qui a changé, document par document",
-                        )
-                        .clicked()
-                        && let (Some(f), Some(st)) = (self.folder.clone(), self.state.as_ref())
-                    {
-                        summary_request = Some(jobs::summarize(
-                            ctx,
-                            f,
-                            st.status.clone(),
-                            st.meta.clone(),
-                            st.versions.first().cloned(),
-                        ));
-                    }
+                    enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(4.0);
                 }
-
-                // Le gros bouton.
                 let label = if tracked {
                     "Enregistrer une version"
                 } else {
@@ -1116,21 +958,37 @@ impl App {
                         .fill(ORANGE)
                         .corner_radius(8.0)
                         .min_size(Vec2::new(ui.available_width(), 40.0));
-                if ui.add_enabled(enabled, button).clicked()
+                if (ui.add_enabled(enabled, button).clicked() || (enter && enabled))
                     && let Some(f) = self.folder.clone()
                 {
-                    let (name, comment) = if !tracked {
-                        ("Première version".to_string(), String::new())
-                    } else if self.save_name.trim().is_empty() {
-                        (default_save_name(), self.save_comment.clone())
+                    if !tracked {
+                        self.job = Some(jobs::save(
+                            ctx,
+                            f,
+                            "Première version".to_string(),
+                            String::new(),
+                            None,
+                        ));
                     } else {
-                        (self.save_name.clone(), self.save_comment.clone())
-                    };
-                    self.job = Some(jobs::save(ctx, f, name, comment, None));
+                        let name = if self.save_name.trim().is_empty() {
+                            default_save_name()
+                        } else {
+                            self.save_name.trim().to_string()
+                        };
+                        // D'abord le résumé des changements, qui devient le commentaire.
+                        self.save_after_summary = Some(name);
+                        self.job = Some(jobs::summarize(
+                            ctx,
+                            f,
+                            state.status.clone(),
+                            state.meta.clone(),
+                            state.versions.first().cloned(),
+                        ));
+                    }
                 }
                 ui.add_space(12.0);
 
-                if self.only.is_none() && (self.advanced || !tracked) {
+                if self.only.is_none() {
                     self.documents_list(ui, ctx);
                     ui.add_space(10.0);
                 }
@@ -1138,21 +996,16 @@ impl App {
                     self.history_list(ui, ctx);
                 }
             });
-        if let Some(job) = summary_request {
-            self.job = Some(job);
-        }
     }
 
     fn documents_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(state) = &self.state else { return };
         ui.label(
             RichText::new(if self.only.is_some() {
-                "DOCUMENT".to_string()
+                "Document".to_string()
             } else {
-                format!("DOCUMENTS ({})", state.scan.files.len())
+                format!("Documents ({})", state.scan.files.len())
             })
-            .small()
-            .strong()
             .weak(),
         );
         // Documents présents, puis documents supprimés depuis la dernière sauvegarde.
@@ -1211,15 +1064,13 @@ impl App {
                         if r.clicked() {
                             clicked = Some(rel.clone());
                         }
-                        r.on_hover_text(rel.as_str());
                         if let Some((t, c)) = status_badge(*st) {
                             badge(ui, t, c);
                         } else if let Some(d) = doc_status {
                             badge(ui, d.label(), crate::theme::doc_status_color(d));
                         }
                         if *open {
-                            ui.label(RichText::new("✎").color(ORANGE_DARK))
-                                .on_hover_text("Ouvert dans Word");
+                            ui.label(RichText::new("✎").color(ORANGE_DARK));
                         }
                     });
                 }
@@ -1231,7 +1082,7 @@ impl App {
 
     fn history_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let trashed = self.state.as_ref().map(|s| s.trashed()).unwrap_or_default();
-        if self.advanced && !trashed.is_empty() {
+        if !trashed.is_empty() {
             let mut back = None;
             egui::CollapsingHeader::new(
                 RichText::new(format!("CORBEILLE ({})", trashed.len()))
@@ -1262,7 +1113,7 @@ impl App {
             ui.add_space(6.0);
         }
         ui.label(RichText::new("Historique").weak());
-        if self.advanced {
+        if self.versions().len() > 8 {
             ui.add(
                 egui::TextEdit::singleline(&mut self.history_query)
                     .hint_text("Rechercher une version")
@@ -1281,7 +1132,7 @@ impl App {
             .show(ui, |ui| {
                 let mut shown = 0;
                 for (i, v) in self.versions().iter().enumerate() {
-                    if self.advanced && !q.is_empty() {
+                    if !q.is_empty() {
                         let hay = format!(
                             "{} {} {} {}",
                             v.name,
@@ -1314,7 +1165,7 @@ impl App {
                                 sub.push_str(" · version actuelle");
                             }
                             ui.label(RichText::new(sub).small().weak());
-                            if self.advanced && !v.comment.is_empty() {
+                            if !v.comment.is_empty() {
                                 ui.label(RichText::new(&v.comment).small().italics());
                             }
                             ui.add_space(6.0);
@@ -1348,6 +1199,7 @@ impl App {
             ));
         }
         if let Some(id) = compare {
+            self.auto_sides = false;
             self.left = Some(Side::Saved(id));
             self.right = Some(Side::Now);
             self.start_diff(ctx);
@@ -1635,6 +1487,7 @@ impl App {
         }
         // Seul un vrai choix dans les menus change la comparaison.
         if (l, r) != before {
+            self.auto_sides = false;
             self.left = Some(l);
             self.right = Some(r);
             self.start_diff(ctx);
