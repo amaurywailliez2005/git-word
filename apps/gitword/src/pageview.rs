@@ -35,6 +35,8 @@ pub struct PageView {
     change: usize,
     /// Défilement demandé : [aller au changement `change`, aller à cette hauteur].
     scroll_to: [Option<f32>; 2],
+    /// Nombre de changements vus à la dernière image (pour la navigation dans l'en-tête).
+    count: usize,
 }
 
 impl Default for PageView {
@@ -49,6 +51,7 @@ impl Default for PageView {
             rx,
             change: 0,
             scroll_to: [None, None],
+            count: 0,
         }
     }
 }
@@ -62,6 +65,28 @@ impl PageView {
         self.pending.clear();
         self.change = 0;
         self.scroll_to = [None, None];
+        self.count = 0;
+    }
+
+    /// Navigation compacte « ◀ 2/5 ▶ » entre les changements, placée dans l'en-tête.
+    pub fn nav(&mut self, ui: &mut egui::Ui) {
+        let n = self.count;
+        if n == 0 {
+            return;
+        }
+        if ui
+            .add_enabled(self.change + 1 < n, egui::Button::new("▶").frame(false))
+            .clicked()
+        {
+            self.go_to_change(self.change + 1);
+        }
+        ui.label(RichText::new(format!("{} / {}", self.change + 1, n)).strong());
+        if ui
+            .add_enabled(self.change > 0, egui::Button::new("◀").frame(false))
+            .clicked()
+        {
+            self.go_to_change(self.change - 1);
+        }
     }
 
     pub fn set(&mut self, pages: PagesResult) {
@@ -167,42 +192,13 @@ impl PageView {
         let total = y;
         row_top.push(total);
 
-        // Barre de navigation.
-        ui.horizontal(|ui| {
-            if n > 0 {
-                if ui
-                    .add_enabled(self.change > 0, egui::Button::new("◀ Précédent"))
-                    .clicked()
-                {
-                    self.go_to_change(self.change - 1);
-                }
-                ui.label(
-                    RichText::new(format!("Changement {} sur {}", self.change + 1, n)).strong(),
-                );
-                if ui
-                    .add_enabled(self.change + 1 < n, egui::Button::new("Suivant ▶"))
-                    .clicked()
-                {
-                    self.go_to_change(self.change + 1);
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Pages : avant {} · après {}",
-                        list(&pages.left.changed),
-                        list(&pages.right.changed)
-                    ))
-                    .weak(),
-                );
-            } else {
-                ui.label(RichText::new("Les deux versions défilent ensemble.").weak());
-            }
-        });
-        ui.add_space(4.0);
+        self.count = n;
 
         let ppp = ui.ctx().pixels_per_point();
         let px = (((page_w * ppp) / 64.0).ceil() * 64.0).clamp(256.0, 1600.0) as u32;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("pages-liees")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink(false);
         if self.scroll_to[0].is_some()
             && let Some(&row) = rows_changed.get(self.change)
@@ -337,7 +333,9 @@ impl PageView {
             self.scroll_to = [None, Some(y)];
             ctx.request_repaint();
         }
-        resp.on_hover_text("Rouge : retiré ou modifié (avant). Vert : ajouté ou modifié (après). Clique pour y aller.");
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         let _ = out;
 
         // Le changement affiché suit le défilement.
@@ -442,8 +440,8 @@ impl PageView {
     }
 }
 
-const RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
-const GREEN: Color32 = Color32::from_rgb(0x16, 0xa3, 0x4a);
+pub const RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
+pub const GREEN: Color32 = Color32::from_rgb(0x16, 0xa3, 0x4a);
 /// Largeur de la règle des changements, à droite.
 const RULER: f32 = 14.0;
 
@@ -453,15 +451,4 @@ struct Frame {
     visible: HashSet<PageKey>,
     /// Rendus à lancer : clé, mise en page, échelle, priorité (0 = le plus urgent).
     wanted: Vec<(PageKey, Arc<Laid>, f32, u8)>,
-}
-
-fn list(pages: &[usize]) -> String {
-    if pages.is_empty() {
-        return "—".into();
-    }
-    let mut s: Vec<String> = pages.iter().take(8).map(|p| (p + 1).to_string()).collect();
-    if pages.len() > 8 {
-        s.push("…".into());
-    }
-    s.join(", ")
 }

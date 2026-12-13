@@ -114,6 +114,9 @@ pub fn install(ctx: &eframe::egui::Context) {
     ctx.set_fonts(fonts);
 
     ctx.all_styles_mut(|s| {
+        // Bulles d'aide : seulement si la souris reste posée, pas à chaque passage.
+        s.interaction.tooltip_delay = 0.9;
+        s.interaction.show_tooltips_only_when_still = true;
         s.text_styles = [
             (TextStyle::Small, FontId::proportional(11.5)),
             (TextStyle::Body, FontId::proportional(14.0)),

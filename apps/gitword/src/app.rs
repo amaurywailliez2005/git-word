@@ -65,6 +65,8 @@ pub struct App {
     pages_error: Option<String>,
     /// Vrai : comparaison du texte seul ; faux : les pages.
     text_mode: bool,
+    /// Ligne du choix des versions dépliée dans l'en-tête de comparaison.
+    versions_open: bool,
 
     save_name: String,
     save_comment: String,
@@ -95,6 +97,18 @@ pub struct App {
 }
 
 impl App {
+    /// Documents modifiés que l'utilisateur voit : seulement le sien en mode « un document ».
+    fn shown_changes(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| {
+            s.status
+                .iter()
+                .filter(|(r, st)| {
+                    **st != Status::Unchanged && self.only.as_ref().is_none_or(|o| o == *r)
+                })
+                .count()
+        })
+    }
+
     pub fn new(pending: Option<PathBuf>) -> Self {
         App {
             show_home: pending.is_none(),
@@ -456,6 +470,14 @@ fn version_label(v: &Version) -> String {
     s
 }
 
+/// La version installée (celle de Velopack), sinon celle du code.
+fn app_version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        gitword_update::current_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+    })
+}
+
 fn date(secs: i64) -> String {
     chrono::DateTime::from_timestamp(secs, 0)
         .map(|d| {
@@ -581,10 +603,8 @@ impl App {
         // Rappel : des changements ne sont pas sauvegardés.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
-            && self
-                .state
-                .as_ref()
-                .is_some_and(|s| s.tracked && s.changes() > 0)
+            && self.state.as_ref().is_some_and(|s| s.tracked)
+            && self.shown_changes() > 0
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_dialog = true;
@@ -705,10 +725,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let home_on = self.show_home || self.folder.is_none();
-                if rail_button(ui, Icon::Home, "Accueil", ORANGE, home_on)
-                    .on_hover_text("Tous tes dossiers")
-                    .clicked()
-                {
+                if rail_button(ui, Icon::Home, "Accueil", ORANGE, home_on).clicked() {
                     self.show_home = true;
                 }
                 if self.folder.is_some()
@@ -727,7 +744,6 @@ impl App {
                         ORANGE,
                         !home_on,
                     )
-                    .on_hover_text("Revenir au document ou au dossier ouvert")
                     .clicked()
                 {
                     self.show_home = false;
@@ -737,8 +753,7 @@ impl App {
                 ui.add_space(6.0);
                 let blue = Color32::from_rgb(0x25, 0x63, 0xeb);
                 let violet = Color32::from_rgb(0x7c, 0x3a, 0xed);
-                let r = rail_button(ui, Icon::Folder, "Ouvrir", blue, false)
-                    .on_hover_text("Ouvrir un document Word ou un dossier");
+                let r = rail_button(ui, Icon::Folder, "Ouvrir", blue, false);
                 let mut pick = 0;
                 egui::Popup::menu(&r).show(|ui| {
                     if ui.button("Un document Word…").clicked() {
@@ -764,7 +779,6 @@ impl App {
                 if tracked
                     && !self.busy()
                     && rail_button(ui, Icon::Tag, "Version", violet, self.tag_dialog.is_some())
-                        .on_hover_text("Créer une version (ex. 2.0)")
                         .clicked()
                 {
                     self.tag_dialog = Some(TagDialog {
@@ -778,10 +792,7 @@ impl App {
                         (Icon::Sun, "Clair")
                     };
                     let amber = Color32::from_rgb(0xd9, 0x77, 0x06);
-                    if rail_button(ui, icon, label, amber, false)
-                        .on_hover_text("Changer de thème")
-                        .clicked()
-                    {
+                    if rail_button(ui, icon, label, amber, false).clicked() {
                         self.light = !self.light;
                         ctx.set_theme(if self.light {
                             egui::Theme::Light
@@ -895,15 +906,19 @@ impl App {
                 } else if let Some(state) = &self.state
                     && !self.show_home
                 {
-                    let n = state.changes();
+                    let n = self.shown_changes();
                     if !state.tracked {
                         ui.label(RichText::new("Pas encore suivi").color(ORANGE_DARK));
                     } else if n == 0 {
                         ui.label(RichText::new("✔ Tout est sauvegardé").color(green));
                     } else {
                         ui.label(
-                            RichText::new(format!("● {n} document(s) modifié(s)"))
-                                .color(ORANGE_DARK),
+                            RichText::new(if self.only.is_some() {
+                                "● Modifié, pas encore enregistré".to_string()
+                            } else {
+                                format!("● {n} document(s) modifié(s)")
+                            })
+                            .color(ORANGE_DARK),
                         );
                     }
                     ui.label(
@@ -922,9 +937,7 @@ impl App {
                     ui.label(RichText::new(text).color(if *ok { green } else { red }));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("Git Word {}", env!("CARGO_PKG_VERSION"))).weak(),
-                    );
+                    ui.label(RichText::new(format!("Git Word {}", app_version())).weak());
                 });
             });
         });
@@ -944,7 +957,6 @@ impl App {
                 ui.add_space(8.0);
                 let Some(state) = &self.state else { return };
                 let tracked = state.tracked;
-                let changes = state.changes();
                 let modified: Vec<String> = state
                     .status
                     .iter()
@@ -953,6 +965,7 @@ impl App {
                     })
                     .map(|(r, _)| r.clone())
                     .collect();
+                let changes = modified.len();
 
                 // Bascule Simple / Avancé.
                 if segmented(ui, &mut self.advanced)
@@ -981,6 +994,8 @@ impl App {
                     (ORANGE, "Pas encore suivi.".to_string())
                 } else if changes == 0 {
                     (green, "Tout est à jour.".to_string())
+                } else if self.only.is_some() {
+                    (ORANGE, "Modifié depuis la dernière version.".to_string())
                 } else if changes == 1 {
                     (ORANGE, "1 document modifié.".to_string())
                 } else {
@@ -1034,7 +1049,6 @@ impl App {
                                         .truncate()
                                         .sense(egui::Sense::click()),
                                     )
-                                    .on_hover_text("Voir ce qui a changé")
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
@@ -1313,12 +1327,7 @@ impl App {
                             ORANGE.gamma_multiply(0.06),
                         );
                     }
-                    let row = row
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!(
-                            "{}\nClic : comparer avec maintenant",
-                            date(v.created)
-                        ));
+                    let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if row.clicked() {
                         match &selected {
                             Some(rel) if self.entry(rel, v).is_some() => compare = Some(v.id),
@@ -1404,11 +1413,12 @@ impl App {
         let doc_status = state.meta.statuses.get(&rel).copied();
         let mut status_request: Option<Option<DocStatus>> = None;
         let mut export_request: Option<(jobs::ExportKind, Side, bool)> = None;
+        let mut unlock = false;
 
         // En-tête : nom et état, puis une seule action visible et un menu pour le reste.
         ui.horizontal(|ui| {
             let short = rel.rsplit('/').next().unwrap_or(&rel);
-            ui.heading(short).on_hover_text(rel.as_str());
+            ui.heading(short);
             if let Some((t, c)) = status_badge(status) {
                 badge(ui, t, c);
             }
@@ -1427,6 +1437,9 @@ impl App {
                 ui.menu_button(RichText::new("•••").strong(), |ui| {
                     if ui.button("Afficher dans le dossier").clicked() {
                         let _ = reveal_in_folder(&path);
+                    }
+                    if open_in_word && ui.button("Word est déjà fermé ? Libérer le document").clicked() {
+                        unlock = true;
                     }
                     if !tracked || busy {
                         return;
@@ -1494,46 +1507,17 @@ impl App {
             });
         });
 
-        if open_in_word {
-            let mut retry = false;
-            egui::Frame::new()
-                .fill(ORANGE_DARK.gamma_multiply(0.15))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Ce document est ouvert dans Word. Ferme-le pour pouvoir revenir \
-                                 à une ancienne version, le renommer ou le mettre à la corbeille.",
-                            )
-                            .strong(),
-                        );
-                        if ui
-                            .button("Word est déjà fermé ?")
-                            .on_hover_text(
-                                "Si Word a planté, il a pu laisser un petit fichier « ~$ » qui fait \
-                                 croire que le document est encore ouvert. Ce bouton le retire.",
-                            )
-                            .clicked()
-                        {
-                            retry = true;
-                        }
-                    });
-                });
-            if retry {
-                self.notice = Some(match gitword_core::remove_word_lock(&path) {
-                    Ok(_) => {
-                        self.touched.store(1, Ordering::Relaxed);
-                        ("Verrou de Word retiré, le document est libre.".into(), true)
-                    }
-                    Err(_) => (
-                        "Word a encore ce document ouvert. Ferme-le dans Word puis réessaie."
-                            .into(),
-                        false,
-                    ),
-                });
-            }
+        if unlock {
+            self.notice = Some(match gitword_core::remove_word_lock(&path) {
+                Ok(_) => {
+                    self.touched.store(1, Ordering::Relaxed);
+                    ("Verrou de Word retiré, le document est libre.".into(), true)
+                }
+                Err(_) => (
+                    "Word a encore ce document ouvert. Ferme-le dans Word puis réessaie.".into(),
+                    false,
+                ),
+            });
         }
 
         if let Some(st) = status_request
@@ -1574,52 +1558,100 @@ impl App {
             self.right.unwrap_or(Side::Now),
         );
         let before = (l, r);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Comparer");
-            egui::ComboBox::from_id_salt("gauche")
-                .width(280.0)
-                .selected_text(self.version_label(l))
-                .show_ui(ui, |ui| {
-                    for o in &options {
-                        ui.selectable_value(&mut l, *o, self.version_label(*o));
-                    }
-                });
-            ui.label("avec");
-            egui::ComboBox::from_id_salt("droite")
-                .width(280.0)
-                .selected_text(self.version_label(r))
-                .show_ui(ui, |ui| {
-                    for o in &options {
-                        ui.selectable_value(&mut r, *o, self.version_label(*o));
-                    }
-                });
-            if let Side::Saved(id) = l {
-                let label = self.version_label(l);
-                let can = !open_in_word && !self.busy();
-                let resp =
-                    ui.add_enabled(can, egui::Button::new("Revenir à la version de gauche…"));
-                let resp = if open_in_word {
-                    resp.on_disabled_hover_text("Ferme d'abord ce document dans Word.")
-                } else {
-                    resp
-                };
-                if resp.clicked() {
-                    self.restore_dialog = Some(RestoreDialog {
-                        rel: rel.clone(),
-                        id,
-                        label,
-                    });
-                }
+        let ready = self
+            .diff
+            .as_ref()
+            .filter(|d| d.rel == rel && d.left == l && d.right == r && l != r);
+        let summary = ready.map(|d| d.summary.sentence());
+
+        // Barre compacte : Pages / Texte, le résumé, la navigation et le choix des versions.
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.text_mode, false, "Pages");
+            ui.selectable_value(&mut self.text_mode, true, "Texte");
+            if let Some(s) = &summary {
+                ui.separator();
+                ui.label(RichText::new(s).strong());
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let arrow = if self.versions_open { "⏶" } else { "⏷" };
+                let text = format!(
+                    "{}  →  {}  {arrow}",
+                    self.version_label(l),
+                    self.version_label(r)
+                );
+                if ui
+                    .add(egui::Button::new(RichText::new(text).small()))
+                    .clicked()
+                {
+                    self.versions_open = !self.versions_open;
+                }
+                if summary.is_some() && !self.text_mode {
+                    ui.separator();
+                    self.pages.nav(ui);
+                }
+            });
         });
+        if self.versions_open {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Gauche").color(crate::pageview::RED));
+                egui::ComboBox::from_id_salt("gauche")
+                    .width(200.0)
+                    .selected_text(self.version_label(l))
+                    .show_ui(ui, |ui| {
+                        for o in &options {
+                            ui.selectable_value(&mut l, *o, self.version_label(*o));
+                        }
+                    });
+                ui.label(RichText::new("Droite").color(crate::pageview::GREEN));
+                egui::ComboBox::from_id_salt("droite")
+                    .width(200.0)
+                    .selected_text(self.version_label(r))
+                    .show_ui(ui, |ui| {
+                        for o in &options {
+                            ui.selectable_value(&mut r, *o, self.version_label(*o));
+                        }
+                    });
+                if let Side::Saved(id) = l {
+                    if open_in_word {
+                        ui.label(
+                            RichText::new("Ferme Word pour revenir à la version de gauche.")
+                                .color(ORANGE_DARK),
+                        );
+                    } else if ui
+                        .add_enabled(
+                            !self.busy(),
+                            egui::Button::new("↶ Revenir à la version de gauche…"),
+                        )
+                        .clicked()
+                    {
+                        self.restore_dialog = Some(RestoreDialog {
+                            rel: rel.clone(),
+                            id,
+                            label: self.version_label(l),
+                        });
+                    }
+                }
+            });
+        }
         // Seul un vrai choix dans les menus change la comparaison.
         if (l, r) != before {
             self.left = Some(l);
             self.right = Some(r);
             self.start_diff(ctx);
         }
+        if self.text_mode {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Montrer :").weak());
+                for (i, name) in ["Texte", "Tableaux", "Images"].iter().enumerate() {
+                    let mut on = !self.hide[i];
+                    if ui.checkbox(&mut on, *name).changed() {
+                        self.hide[i] = !on;
+                    }
+                }
+            });
+        }
+        ui.add_space(2.0);
 
-        ui.separator();
         if self.diff_job.is_some() && self.diff.as_ref().is_none_or(|d| d.rel != rel) {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1635,43 +1667,13 @@ impl App {
             return;
         }
         if l == r {
-            ui.label("Choisis deux versions différentes à comparer.");
+            ui.label("Choisis deux versions différentes à comparer (bouton des versions, en haut à droite).");
             return;
         }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.text_mode, false, "Pages");
-            ui.selectable_value(&mut self.text_mode, true, "Texte seul");
-            ui.separator();
-            ui.label(RichText::new(diff.summary.sentence()).strong());
-        });
-        ui.columns(2, |cols| {
-            cols[0].label(
-                RichText::new(format!("AVANT · {}", self.version_label(l)))
-                    .small()
-                    .strong()
-                    .color(Color32::from_rgb(0xdc, 0x26, 0x26)),
-            );
-            cols[1].label(
-                RichText::new(format!("APRÈS · {}", self.version_label(r)))
-                    .small()
-                    .strong()
-                    .color(Color32::from_rgb(0x16, 0xa3, 0x4a)),
-            );
-        });
-        ui.add_space(4.0);
         if diff.summary.is_empty() {
             ui.label(RichText::new("Le texte et les images sont identiques entre ces deux versions (la mise en forme a peut-être changé).").weak());
         }
         if self.text_mode {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Montrer :").weak());
-                for (i, name) in ["Texte", "Tableaux", "Images"].iter().enumerate() {
-                    let mut on = !self.hide[i];
-                    if ui.checkbox(&mut on, *name).changed() {
-                        self.hide[i] = !on;
-                    }
-                }
-            });
             crate::diffview::show(ui, &diff.rows, self.hide);
         } else if self.pages.is_for(&rel) {
             self.pages.show(ui);
