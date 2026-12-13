@@ -64,6 +64,8 @@ pub struct App {
     pages_error: Option<String>,
     /// Vrai : comparaison du texte seul ; faux : les pages.
     text_mode: bool,
+    /// Le dossier d'où l'on a ouvert le document, pour y revenir.
+    from_folder: Option<PathBuf>,
     /// Les versions comparées ont été choisies par Git Word (pas par l'utilisateur) : elles
     /// suivent l'état du document (dernière version ↔ maintenant dès qu'il est modifié).
     auto_sides: bool,
@@ -153,6 +155,7 @@ impl App {
             return;
         }
         self.home.remember(&file);
+        self.from_folder = None;
         self.only = Some(name.clone());
         self.open_folder(ctx, dir);
         self.only = Some(name.clone());
@@ -578,10 +581,12 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_dialog = true;
         }
-        if let Some(path) = self.pending.take()
-            && path.is_file()
-        {
-            self.open_document(&ctx, path);
+        if let Some(path) = self.pending.take() {
+            if path.is_dir() {
+                self.home.open_folder(&path);
+            } else if path.is_file() {
+                self.open_document(&ctx, path);
+            }
         }
         // Un document Word lâché sur la fenêtre s'ouvre, où qu'on soit.
         if let Some(p) = ctx.input(|i| {
@@ -638,14 +643,42 @@ impl App {
             let busy = self.busy();
             let mut action = None;
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.set_max_width(900.0);
                 action = self.home.show(ui, busy);
             });
             match action {
-                Some(crate::home::Action::Open(p)) => self.open_document(&ctx, p),
+                Some(crate::home::Action::Open(p, dir)) => {
+                    self.open_document(&ctx, p);
+                    self.from_folder = dir;
+                }
                 Some(crate::home::Action::Pick) => {
                     if let Some(p) = pick_word() {
                         self.open_document(&ctx, p);
+                    }
+                }
+                Some(crate::home::Action::PickFolder) => {
+                    if let Some(d) = rfd::FileDialog::new()
+                        .set_title("Quel dossier de documents Word ?")
+                        .pick_folder()
+                    {
+                        self.home.open_folder(&d);
+                    }
+                }
+                Some(crate::home::Action::Pdf(paths)) => {
+                    // Un dossier coché donne tous ses documents Word.
+                    let mut docs = Vec::new();
+                    for p in paths {
+                        if p.is_dir() {
+                            docs.extend(crate::home::word_files(&p));
+                        } else {
+                            docs.push(p);
+                        }
+                    }
+                    if !docs.is_empty()
+                        && let Some(dest) = rfd::FileDialog::new()
+                            .set_title("Où enregistrer les PDF ?")
+                            .pick_folder()
+                    {
+                        self.job = Some(jobs::pdfs(&ctx, docs, dest));
                     }
                 }
                 None => {}
@@ -747,7 +780,18 @@ impl App {
                     }
                     // Pastille : le document (ou dossier) ouvert ; un clic ouvre le menu.
                     let (icon, name) = match (&self.folder, &self.only) {
-                        (Some(_), Some(o)) => (Icon::File, o.clone()),
+                        (Some(_), Some(o)) => (
+                            Icon::File,
+                            match &self.from_folder {
+                                Some(d) => format!(
+                                    "{} › {o}",
+                                    d.file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default()
+                                ),
+                                None => o.clone(),
+                            },
+                        ),
                         (Some(f), None) => (
                             Icon::Folder,
                             f.file_name()
@@ -801,7 +845,21 @@ impl App {
                         if ui.button("Ouvrir un autre document Word…").clicked() {
                             pick = 1;
                         }
-                        if ui.button("Documents récents").clicked() {
+                        if let Some(d) = &self.from_folder
+                            && ui
+                                .button(format!(
+                                    "Revenir au dossier « {} »",
+                                    d.file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default()
+                                ))
+                                .clicked()
+                        {
+                            self.home.open_folder(&d.clone());
+                            self.show_home = true;
+                        }
+                        if ui.button("Accueil").clicked() {
+                            self.home.close_folder();
                             self.show_home = true;
                         }
                         let tracked = self.state.as_ref().is_some_and(|s| s.tracked);

@@ -764,6 +764,53 @@ pub fn export(
     })
 }
 
+/// Met plusieurs documents Word en PDF dans `dest` (tels qu'ils sont enregistrés).
+pub fn pdfs(ctx: &egui::Context, docs: Vec<PathBuf>, dest: PathBuf) -> Job {
+    let ctx2 = ctx.clone();
+    spawn(ctx, false, "Export en PDF…", move |tx| {
+        let total = docs.len();
+        let mut done = 0;
+        let mut failed = Vec::new();
+        for (i, doc) in docs.iter().enumerate() {
+            let name = doc
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "document".into());
+            progress(
+                tx,
+                &ctx2,
+                format!("Export en PDF… {} / {total} : {name}", i + 1),
+            );
+            let r = std::fs::read(doc)
+                .map_err(|e| e.to_string())
+                .and_then(|b| gitword_render::to_pdf(&b))
+                .and_then(|pdf| {
+                    // Jamais d'écrasement : « nom (2).pdf » si le PDF existe déjà.
+                    let mut out = dest.join(format!("{name}.pdf"));
+                    let mut k = 2;
+                    while out.exists() {
+                        out = dest.join(format!("{name} ({k}).pdf"));
+                        k += 1;
+                    }
+                    std::fs::write(&out, pdf).map_err(|e| e.to_string())
+                });
+            match r {
+                Ok(()) => done += 1,
+                Err(_) => failed.push(name),
+            }
+        }
+        let result = if failed.is_empty() {
+            Ok(format!("{done} PDF créé(s) dans {}", dest.display()))
+        } else {
+            Err(format!(
+                "{done} PDF créé(s), échec pour : {}",
+                failed.join(", ")
+            ))
+        };
+        let _ = tx.send(Msg::Exported(result.map_err(|e| e.to_string())));
+    })
+}
+
 /// Écrit le PDF de relecture : la version de droite avec ses changements surlignés.
 pub fn export_review(ctx: &egui::Context, laid: Arc<gitword_render::Laid>, dest: PathBuf) -> Job {
     spawn(ctx, false, "PDF de relecture…", move |tx| {
