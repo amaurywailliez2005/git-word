@@ -99,10 +99,24 @@ pub struct App {
     update_rx: Option<std::sync::mpsc::Receiver<Result<gitword_update::Check, String>>>,
     update: Option<gitword_update::Update>,
     update_dialog: bool,
+    /// Dernière recherche de mise à jour.
+    update_checked: Option<Instant>,
     updating: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl App {
+    /// Cherche et télécharge une mise à jour, en arrière-plan.
+    fn check_update(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gitword_update::check_and_download());
+            c.request_repaint();
+        });
+        self.update_rx = Some(rx);
+        self.update_checked = Some(Instant::now());
+    }
+
     /// Documents modifiés que l'utilisateur voit : seulement le sien en mode « un document ».
     fn shown_changes(&self) -> usize {
         self.state.as_ref().map_or(0, |s| {
@@ -538,6 +552,15 @@ fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 impl eframe::App for App {
+    /// À la fermeture, une mise à jour téléchargée s'installe toute seule.
+    fn on_exit(&mut self) {
+        if let Some(u) = &self.update
+            && self.updating.is_none()
+        {
+            gitword_update::apply_on_exit(u);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let started = Instant::now();
         let t0 = Instant::now();
@@ -558,13 +581,7 @@ impl App {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             // Une seule fois au démarrage : vérifier les mises à jour.
-            let (tx, rx) = std::sync::mpsc::channel();
-            let c = ctx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(gitword_update::check());
-                c.request_repaint();
-            });
-            self.update_rx = Some(rx);
+            self.check_update(&ctx);
             ctx.set_theme(if self.light {
                 egui::Theme::Light
             } else {
@@ -604,8 +621,24 @@ impl App {
         {
             self.update_rx = None;
             if let Ok(gitword_update::Check::Available(u)) = r {
+                self.notice = Some((
+                    format!(
+                        "Mise à jour {} téléchargée : elle s'installera à la fermeture.",
+                        u.version
+                    ),
+                    true,
+                ));
                 self.update = Some(u);
             }
+        }
+        // Revérifie de temps en temps : une version publiée pendant qu'on travaille arrive aussi.
+        if self.update.is_none()
+            && self.update_rx.is_none()
+            && self
+                .update_checked
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(3 * 3600))
+        {
+            self.check_update(&ctx);
         }
         if let Some(rx) = &self.updating
             && let Ok(err) = rx.try_recv()
@@ -891,7 +924,7 @@ impl App {
                                 .add(
                                     egui::Button::new(
                                         crate::theme::strong(
-                                            format!("Mettre à jour ({})", u.version),
+                                            format!("Redémarrer pour la {}", u.version),
                                             14.0,
                                         )
                                         .color(Color32::WHITE),
@@ -1599,7 +1632,7 @@ impl App {
                             });
                         }
                     }
-                    ui.label("Git Word va se fermer, s'installer et se relancer.");
+                    ui.label("Git Word va se fermer, s'installer et se relancer. Sinon, elle s'installera toute seule à la prochaine fermeture.");
                     if changes > 0 {
                         ui.colored_label(
                             ORANGE_DARK,

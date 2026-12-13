@@ -1,8 +1,9 @@
 //! Installation et mises à jour automatiques, avec Velopack.
 //!
 //! Les versions sont publiées comme « releases » GitHub par le flux `release.yml`. L'app
-//! installée vérifie au démarrage s'il en existe une plus récente ; si oui, elle propose de
-//! l'installer et de redémarrer. Lancée sans installation (par exemple depuis `cargo run`),
+//! installée regarde au démarrage (puis de temps en temps) s'il en existe une plus récente,
+//! la télécharge en silence, et l'installe toute seule à la fermeture ; on peut aussi
+//! redémarrer tout de suite. Lancée sans installation (par exemple depuis `cargo run`),
 //! elle ne vérifie rien.
 
 use velopack::sources::GithubSource;
@@ -52,6 +53,26 @@ pub fn check() -> Result<Check, String> {
             info,
         })),
         _ => Ok(Check::UpToDate),
+    }
+}
+
+/// Regarde s'il existe une version plus récente et, si oui, la télécharge (appel réseau :
+/// hors de la fenêtre). `Available` veut alors dire « prête à installer ».
+pub fn check_and_download() -> Result<Check, String> {
+    let check = check()?;
+    if let Check::Available(u) = &check {
+        let um = manager().ok_or("Git Word n'est pas installé")?;
+        um.download_updates(&u.info, None)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(check)
+}
+
+/// À la fermeture : installe la mise à jour téléchargée dès que l'app est fermée, sans rien
+/// demander et sans la relancer. La prochaine ouverture est donc à jour.
+pub fn apply_on_exit(update: &Update) {
+    if let Some(um) = manager() {
+        let _ = um.wait_exit_then_apply_updates(&*update.info, true, false, Vec::<String>::new());
     }
 }
 
