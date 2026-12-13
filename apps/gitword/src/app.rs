@@ -126,7 +126,6 @@ impl App {
     }
 
     fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
-        self.home.remember(&path);
         self.show_home = false;
         self.folder = Some(path.clone());
         self.only = None;
@@ -135,7 +134,7 @@ impl App {
         self.diff = None;
         self.notice = None;
         self.watch(ctx, &path);
-        self.job = Some(jobs::analyse(ctx, path, false));
+        self.job = Some(jobs::analyse(ctx, path, self.only.clone(), false));
     }
 
     /// Ouvre un seul document : son dossier est suivi sans les sous-dossiers (sauf s'il
@@ -153,6 +152,8 @@ impl App {
             self.notice = Some((format!("Impossible de préparer le dossier : {e}"), false));
             return;
         }
+        self.home.remember(&file);
+        self.only = Some(name.clone());
         self.open_folder(ctx, dir);
         self.only = Some(name.clone());
         self.selected = Some(name);
@@ -223,7 +224,8 @@ impl App {
                             (self.save_after_summary.take(), self.folder.clone())
                         {
                             // Le commentaire de la version dit tout seul ce qui a changé.
-                            self.job = Some(jobs::save(ctx, f, name, text, None));
+                            self.job =
+                                Some(jobs::save(ctx, f, name, text, None, self.only.clone()));
                         } else if self.save_comment.trim().is_empty() {
                             self.save_comment = text;
                         } else {
@@ -255,7 +257,7 @@ impl App {
                             self.diff_stamp = None;
                         }
                         if let Some(f) = self.folder.clone() {
-                            self.job = Some(jobs::analyse(ctx, f, true));
+                            self.job = Some(jobs::analyse(ctx, f, self.only.clone(), true));
                         }
                         break;
                     }
@@ -334,15 +336,6 @@ impl App {
             }
             _ => (Side::Saved(latest.id), Side::Now),
         }
-    }
-
-    fn select(&mut self, ctx: &egui::Context, rel: String) {
-        let (l, r) = self.default_sides(&rel);
-        self.selected = Some(rel);
-        self.left = Some(l);
-        self.right = Some(r);
-        self.auto_sides = true;
-        self.start_diff(ctx);
     }
 
     fn start_diff(&mut self, ctx: &egui::Context) {
@@ -503,7 +496,15 @@ fn date(secs: i64) -> String {
 }
 
 /// « il y a 3 jours », comme dans un historique Git.
-fn ago(secs: i64) -> String {
+/// Demande un document Word à ouvrir.
+fn pick_word() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Quel document Word suivre ?")
+        .add_filter("Word", &["docx"])
+        .pick_file()
+}
+
+pub fn ago(secs: i64) -> String {
     let secs = secs.max(0);
     match secs {
         0..60 => "à l'instant".into(),
@@ -577,12 +578,21 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_dialog = true;
         }
-        if let Some(path) = self.pending.take() {
-            if path.is_file() {
-                self.open_document(&ctx, path);
-            } else {
-                self.open_folder(&ctx, path);
-            }
+        if let Some(path) = self.pending.take()
+            && path.is_file()
+        {
+            self.open_document(&ctx, path);
+        }
+        // Un document Word lâché sur la fenêtre s'ouvre, où qu'on soit.
+        if let Some(p) = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .find(|p| crate::home::is_word(p))
+        }) && !self.busy()
+        {
+            self.open_document(&ctx, p);
         }
         if let Some(rx) = &self.update_rx
             && let Ok(r) = rx.try_recv()
@@ -614,7 +624,7 @@ impl App {
             };
             if settled || t.elapsed() >= every {
                 self.touched.store(0, Ordering::Relaxed);
-                self.job = Some(jobs::analyse(&ctx, folder.clone(), true));
+                self.job = Some(jobs::analyse(&ctx, folder.clone(), self.only.clone(), true));
             } else if touched > 0 {
                 ctx.request_repaint_after(SETTLE);
             } else {
@@ -632,25 +642,10 @@ impl App {
                 action = self.home.show(ui, busy);
             });
             match action {
-                Some(crate::home::Action::Open(p)) => self.open_folder(&ctx, p),
-                Some(crate::home::Action::Renamed(old, new)) => {
-                    if self.folder.as_ref() == Some(&old) {
-                        self.folder = Some(new.clone());
-                        self.watch(&ctx, &new);
-                        self.job = Some(jobs::analyse(&ctx, new, true));
-                    }
-                }
-                Some(crate::home::Action::Add) => {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        self.open_folder(&ctx, p);
-                    }
-                }
-                Some(crate::home::Action::Extract(folders)) => {
-                    if let Some(dest) = rfd::FileDialog::new()
-                        .set_title("Où enregistrer les PDF ?")
-                        .pick_folder()
-                    {
-                        self.job = Some(jobs::extract_pdfs(&ctx, folders, dest));
+                Some(crate::home::Action::Open(p)) => self.open_document(&ctx, p),
+                Some(crate::home::Action::Pick) => {
+                    if let Some(p) = pick_word() {
+                        self.open_document(&ctx, p);
                     }
                 }
                 None => {}
@@ -691,6 +686,29 @@ impl App {
         }
     }
 
+    /// Petit bouton lune / soleil.
+    fn theme_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::icons::Icon;
+        let (r, resp) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        crate::icons::paint(
+            ui.painter(),
+            r.center(),
+            if self.light { Icon::Moon } else { Icon::Sun },
+            Color32::from_rgb(0xd9, 0x77, 0x06),
+            ui.visuals().window_fill,
+        );
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.toggle_theme(ctx);
+        }
+    }
+
     /// L'unique barre du haut : logo, document ouvert (un clic pour en ouvrir un autre),
     /// mise à jour et thème.
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -720,6 +738,13 @@ impl App {
                     }
                     ui.add_space(16.0);
 
+                    if self.folder.is_none() {
+                        // Rien d'ouvert : l'accueil a déjà son gros bouton.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.theme_button(ui, ctx);
+                        });
+                        return;
+                    }
                     // Pastille : le document (ou dossier) ouvert ; un clic ouvre le menu.
                     let (icon, name) = match (&self.folder, &self.only) {
                         (Some(_), Some(o)) => (Icon::File, o.clone()),
@@ -773,13 +798,10 @@ impl App {
                             }
                             ui.separator();
                         }
-                        if ui.button("Ouvrir un document Word…").clicked() {
+                        if ui.button("Ouvrir un autre document Word…").clicked() {
                             pick = 1;
                         }
-                        if ui.button("Ouvrir un dossier entier…").clicked() {
-                            pick = 2;
-                        }
-                        if ui.button("Tous mes dossiers").clicked() {
+                        if ui.button("Documents récents").clicked() {
                             self.show_home = true;
                         }
                         let tracked = self.state.as_ref().is_some_and(|s| s.tracked);
@@ -796,41 +818,13 @@ impl App {
                         }
                     });
                     if pick == 1
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Word", &["docx"])
-                            .pick_file()
+                        && let Some(path) = pick_word()
                     {
                         self.open_document(ctx, path);
                     }
-                    if pick == 2
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.open_folder(ctx, path);
-                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (r, resp) =
-                            ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(
-                                r,
-                                8.0,
-                                ui.visuals().widgets.hovered.weak_bg_fill,
-                            );
-                        }
-                        crate::icons::paint(
-                            ui.painter(),
-                            r.center(),
-                            if self.light { Icon::Moon } else { Icon::Sun },
-                            Color32::from_rgb(0xd9, 0x77, 0x06),
-                            ui.visuals().window_fill,
-                        );
-                        if resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.toggle_theme(ctx);
-                        }
+                        self.theme_button(ui, ctx);
                         if self.updating.is_some() {
                             ui.spinner();
                             ui.label("Installation de la mise à jour…");
@@ -968,6 +962,7 @@ impl App {
                             "Première version".to_string(),
                             String::new(),
                             None,
+                            self.only.clone(),
                         ));
                     } else {
                         let name = if self.save_name.trim().is_empty() {
@@ -988,96 +983,10 @@ impl App {
                 }
                 ui.add_space(12.0);
 
-                if self.only.is_none() {
-                    self.documents_list(ui, ctx);
-                    ui.add_space(10.0);
-                }
                 if tracked {
                     self.history_list(ui, ctx);
                 }
             });
-    }
-
-    fn documents_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let Some(state) = &self.state else { return };
-        ui.label(
-            RichText::new(if self.only.is_some() {
-                "Document".to_string()
-            } else {
-                format!("Documents ({})", state.scan.files.len())
-            })
-            .weak(),
-        );
-        // Documents présents, puis documents supprimés depuis la dernière sauvegarde.
-        let meta = &state.meta;
-        let mut rows: Vec<(String, Status, bool)> = state
-            .scan
-            .files
-            .iter()
-            .map(|f| {
-                (
-                    f.relative.clone(),
-                    state
-                        .status
-                        .get(&f.relative)
-                        .copied()
-                        .unwrap_or(Status::Unchanged),
-                    f.open_in_word,
-                )
-            })
-            .collect();
-        rows.extend(
-            state
-                .status
-                .iter()
-                .filter(|(_, s)| **s == Status::Deleted)
-                .map(|(r, s)| (r.clone(), *s, false)),
-        );
-        if let Some(o) = &self.only {
-            rows.retain(|(r, _, _)| r == o);
-        }
-        // Les documents modifiés, nouveaux ou supprimés d'abord : on les voit tout de suite.
-        rows.sort_by_key(|(_, s, _)| *s == Status::Unchanged);
-        let doc_statuses: Vec<Option<DocStatus>> = rows
-            .iter()
-            .map(|(r, _, _)| meta.statuses.get(r).copied())
-            .collect();
-        let mut clicked = None;
-        let row_h = 26.0;
-        egui::ScrollArea::vertical()
-            .id_salt("docs")
-            .max_height(ui.available_height() * 0.55)
-            .auto_shrink([false, true])
-            .show_rows(ui, row_h, rows.len(), |ui, range| {
-                for (i, (rel, st, open)) in rows[range.clone()].iter().enumerate() {
-                    let doc_status = doc_statuses[range.start + i];
-                    ui.horizontal(|ui| {
-                        let sel = self.selected.as_deref() == Some(rel.as_str());
-                        let name = rel.rsplit('/').next().unwrap_or(rel);
-                        let r = ui.add(
-                            egui::Button::selectable(sel, name)
-                                .right_text("")
-                                .truncate()
-                                .frame_when_inactive(false)
-                                .min_size(Vec2::new(ui.available_width() - 90.0, row_h - 4.0)),
-                        );
-                        if r.clicked() {
-                            clicked = Some(rel.clone());
-                        }
-                        if let Some((t, c)) = status_badge(*st) {
-                            badge(ui, t, c);
-                        } else if let Some(d) = doc_status {
-                            badge(ui, d.label(), crate::theme::doc_status_color(d));
-                        }
-                        if *open {
-                            ui.label(RichText::new("✎").color(ORANGE_DARK));
-                        }
-                    });
-                }
-            });
-        if let Some(rel) = clicked {
-            self.select(ctx, rel);
-        }
     }
 
     fn history_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1523,9 +1432,6 @@ impl App {
             ui.label("Choisis deux versions différentes à comparer (bouton des versions, en haut à droite).");
             return;
         }
-        if diff.summary.is_empty() {
-            ui.label(RichText::new("Le texte et les images sont identiques entre ces deux versions (la mise en forme a peut-être changé).").weak());
-        }
         if self.text_mode {
             crate::diffview::show(ui, &diff.rows, self.hide);
         } else if self.pages.is_for(&rel) {
@@ -1583,7 +1489,14 @@ impl App {
                 let latest = self.versions().first().map(|v| v.id);
                 self.job = Some(match latest {
                     Some(id) if changes == 0 => jobs::tag(ctx, f, id, tag),
-                    _ => jobs::save(ctx, f, tag.clone(), self.save_comment.clone(), Some(tag)),
+                    _ => jobs::save(
+                        ctx,
+                        f,
+                        tag.clone(),
+                        self.save_comment.clone(),
+                        Some(tag),
+                        self.only.clone(),
+                    ),
                 });
                 close = true;
             }
@@ -1675,8 +1588,14 @@ impl App {
                                 self.save_name.clone()
                             };
                             self.quit_after_save = true;
-                            self.job =
-                                Some(jobs::save(ctx, f, name, self.save_comment.clone(), None));
+                            self.job = Some(jobs::save(
+                                ctx,
+                                f,
+                                name,
+                                self.save_comment.clone(),
+                                None,
+                                self.only.clone(),
+                            ));
                             close = true;
                         }
                     });

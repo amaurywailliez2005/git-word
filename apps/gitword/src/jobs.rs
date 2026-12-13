@@ -114,7 +114,9 @@ fn progress(tx: &Sender<Msg>, ctx: &egui::Context, text: String) {
 }
 
 /// Analyse le dossier et compare avec la dernière sauvegarde.
-pub fn analyse(ctx: &egui::Context, root: PathBuf, silent: bool) -> Job {
+/// Analyse le dossier. Avec `only`, tout est vu du seul point de vue de ce document : ses
+/// versions à lui, et son état par rapport à sa dernière version.
+pub fn analyse(ctx: &egui::Context, root: PathBuf, only: Option<String>, silent: bool) -> Job {
     let ctx2 = ctx.clone();
     spawn(ctx, silent, "Analyse du dossier…", move |tx| {
         let mut last = std::time::Instant::now();
@@ -141,8 +143,12 @@ pub fn analyse(ctx: &egui::Context, root: PathBuf, silent: bool) -> Job {
                     });
                 };
                 let meta = store.meta();
-                let versions = store.versions().map_err(|e| e.to_string())?;
-                let listing = listing(&root, &scan);
+                let mut versions = store.versions().map_err(|e| e.to_string())?;
+                let mut listing = listing(&root, &scan);
+                if let Some(o) = &only {
+                    versions.retain(|v| meta.entry_in(o, v).is_some());
+                    listing.retain(|(rel, _, _)| rel == o);
+                }
                 let mut status = store.status(versions.first(), &listing);
                 // Un document renommé depuis la dernière sauvegarde : il est « modifié »
                 // (à sauvegarder sous son nouveau nom) et son ancien nom n'est pas « supprimé ».
@@ -154,9 +160,12 @@ pub fn analyse(ctx: &egui::Context, root: PathBuf, silent: bool) -> Job {
                         }
                     }
                 }
+                if let Some(o) = &only {
+                    status.retain(|rel, _| rel == o);
+                }
                 Ok(FolderState {
                     scan,
-                    tracked: true,
+                    tracked: only.is_none() || !versions.is_empty(),
                     versions,
                     status,
                     meta,
@@ -185,6 +194,7 @@ pub fn save(
     name: String,
     comment: String,
     tag: Option<String>,
+    only: Option<String>,
 ) -> Job {
     let ctx2 = ctx.clone();
     spawn(ctx, false, "Sauvegarde…", move |tx| {
@@ -194,7 +204,12 @@ pub fn save(
                 None => Store::init(&root).map_err(|e| e.to_string())?,
             };
             let scan = scan_word_files(&root, &mut |_| {}).map_err(|e| e.to_string())?;
-            let names: Vec<String> = scan.files.iter().map(|f| f.relative.clone()).collect();
+            let names: Vec<String> = scan
+                .files
+                .iter()
+                .map(|f| f.relative.clone())
+                .filter(|r| only.as_ref().is_none_or(|o| o == r))
+                .collect();
             let v = store
                 .save(&name, &comment, &names, &mut |done, total| {
                     progress(
@@ -647,90 +662,6 @@ pub fn export_name(rel: &str, v: Option<&Version>, suffix: &str, ext: &str) -> S
     format!("{}_{}{suffix}_{when}.{ext}", stem, clean(&label))
 }
 
-/// « Extraire en PDF » : pour chaque dossier, la dernière version nommée de chaque document
-/// .docx, en PDF, dans `dest/<nom du dossier>/`.
-pub fn extract_pdfs(ctx: &egui::Context, folders: Vec<PathBuf>, dest: PathBuf) -> Job {
-    let ctx2 = ctx.clone();
-    spawn(ctx, false, "Extraction en PDF…", move |tx| {
-        let (mut done, mut failed, mut skipped) = (0usize, Vec::new(), Vec::new());
-        for folder in &folders {
-            let name = folder.file_name().map_or_else(
-                || "Dossier".to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            let Some(store) = Store::open(folder) else {
-                skipped.push(format!("{name} (pas suivi)"));
-                continue;
-            };
-            let versions = store.versions().unwrap_or_default();
-            let Some(v) = versions.iter().find(|v| v.tag.is_some()) else {
-                skipped.push(format!("{name} (aucune version nommée)"));
-                continue;
-            };
-            let out_dir = dest.join(&name);
-            if let Err(e) = std::fs::create_dir_all(&out_dir) {
-                failed.push(format!("{name} : {e}"));
-                continue;
-            }
-            let docs: Vec<_> = v
-                .files
-                .iter()
-                .filter(|(rel, _)| rel.to_ascii_lowercase().ends_with(".docx"))
-                .collect();
-            // Plusieurs documents à la fois (chacun reste en mémoire le temps de sa mise en page).
-            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let results = std::sync::Mutex::new(Vec::new());
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some((rel, entry)) = docs.get(i) else {
-                                break;
-                            };
-                            let _ = tx.send(Msg::Progress(format!(
-                                "{name} : {rel} ({}/{})",
-                                i + 1,
-                                docs.len()
-                            )));
-                            ctx2.request_repaint();
-                            let r = store
-                                .rebuild(entry)
-                                .map_err(|e| e.to_string())
-                                .and_then(|b| gitword_render::to_pdf(&b))
-                                .and_then(|pdf| {
-                                    let file = export_name(rel, Some(v), "", "pdf");
-                                    std::fs::write(out_dir.join(file), pdf)
-                                        .map_err(|e| e.to_string())
-                                });
-                            if let Ok(mut all) = results.lock() {
-                                all.push(r.map_err(|e| format!("{rel} : {e}")));
-                            }
-                        }
-                    });
-                }
-            });
-            for r in results.into_inner().unwrap_or_default() {
-                match r {
-                    Ok(()) => done += 1,
-                    Err(e) => failed.push(e),
-                }
-            }
-        }
-        let mut msg = format!("{done} PDF extrait{}", if done > 1 { "s" } else { "" });
-        if !skipped.is_empty() {
-            msg.push_str(&format!(" · ignorés : {}", skipped.join(", ")));
-        }
-        let result = if failed.is_empty() {
-            Ok(msg)
-        } else {
-            Err(format!("{msg} · échecs : {}", failed.join(" ; ")))
-        };
-        let _ = tx.send(Msg::Exported(result));
-    })
-}
-
 /// Sauvegarde tout le dossier si `modified` (avant une opération qui change un document).
 fn save_first(store: &Store, root: &Path, modified: bool, why: &str) -> Result<(), String> {
     if !modified {
@@ -810,7 +741,12 @@ pub fn restore(
             let store = Store::open(&root).ok_or("historique introuvable")?;
             if modified {
                 let scan = scan_word_files(&root, &mut |_| {}).map_err(|e| e.to_string())?;
-                let names: Vec<String> = scan.files.iter().map(|f| f.relative.clone()).collect();
+                let names: Vec<String> = scan
+                    .files
+                    .iter()
+                    .map(|f| f.relative.clone())
+                    .filter(|r| *r == rel)
+                    .collect();
                 store
                     .save(
                         &format!("Avant le retour à « {label} »"),
@@ -850,29 +786,5 @@ mod tests {
                 (Some(2), Some(3))
             ]
         );
-    }
-
-    /// Essai sur un vrai dossier : `GITWORD_ESSAI=/chemin cargo test -p gitword -- --ignored`.
-    #[test]
-    #[ignore]
-    fn extraction_en_pdf() {
-        let Some(dir) = std::env::var_os("GITWORD_ESSAI") else {
-            return;
-        };
-        let dest = std::env::temp_dir().join("gitword-extrait");
-        let _ = std::fs::remove_dir_all(&dest);
-        let ctx = eframe::egui::Context::default();
-        let job = super::extract_pdfs(&ctx, vec![dir.into()], dest.clone());
-        loop {
-            match job.rx.recv().unwrap() {
-                super::Msg::Exported(r) => {
-                    println!("{r:?}");
-                    assert!(r.is_ok());
-                    break;
-                }
-                super::Msg::Progress(p) => println!("{p}"),
-                _ => {}
-            }
-        }
     }
 }

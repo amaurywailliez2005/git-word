@@ -207,12 +207,3 @@ pub fn install(ctx: &eframe::egui::Context) {
         w.open.weak_bg_fill = Color32::from_rgb(0x3a, 0x37, 0x34);
     });
 }
-
-/// Fond d'une carte (encadré arrondi) selon le thème.
-pub fn card(v: &Visuals) -> eframe::egui::Frame {
-    eframe::egui::Frame::new()
-        .fill(v.window_fill)
-        .stroke(v.widgets.noninteractive.bg_stroke)
-        .corner_radius(10.0)
-        .inner_margin(eframe::egui::Margin::same(12))
-}

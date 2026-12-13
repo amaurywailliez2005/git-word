@@ -1,53 +1,48 @@
-//! L'écran d'accueil : les dossiers suivis, à ouvrir ou à extraire en PDF ensemble.
+//! L'écran d'accueil : les documents Word ouverts récemment, et un gros bouton pour en
+//! ouvrir un. Git Word suit un document à la fois.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
-use eframe::egui::{self, RichText, Vec2};
+use eframe::egui::{self, Color32, RichText, Vec2};
 use gitword_store::Store;
 
 use crate::theme::ORANGE;
 
-/// Ce qu'on montre d'un dossier sur l'accueil.
+/// Combien de documents récents on retient.
+const MAX_RECENT: usize = 12;
+
+/// Ce qu'on montre d'un document récent.
 #[derive(Clone, Default)]
-pub struct FolderInfo {
+pub struct DocInfo {
     pub exists: bool,
-    pub tracked: bool,
-    pub docs: usize,
     pub versions: usize,
-    /// Dernière version nommée (ex. « Version 2.0 ») et sa date.
-    pub last_tag: Option<(String, i64)>,
+    /// Date de la dernière version.
+    pub last: Option<i64>,
 }
 
 /// Ce que l'utilisateur a demandé sur l'accueil.
 pub enum Action {
     Open(PathBuf),
-    /// Le dossier a été renommé (ancien chemin, nouveau chemin).
-    Renamed(PathBuf, PathBuf),
-    Add,
-    Extract(Vec<PathBuf>),
+    Pick,
 }
 
 #[derive(Default)]
 pub struct Home {
-    folders: Vec<PathBuf>,
-    selected: BTreeSet<PathBuf>,
-    info: HashMap<PathBuf, FolderInfo>,
-    info_rx: Option<Receiver<Vec<(PathBuf, FolderInfo)>>>,
-    /// Renommage en cours : dossier et nouveau nom.
-    renaming: Option<(PathBuf, String)>,
-    rename_error: Option<String>,
+    docs: Vec<PathBuf>,
+    info: HashMap<PathBuf, DocInfo>,
+    info_rx: Option<Receiver<Vec<(PathBuf, DocInfo)>>>,
 }
 
 impl Home {
     pub fn load() -> Self {
-        let folders = config_path()
+        let docs = config_path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
             .unwrap_or_default();
         Home {
-            folders,
+            docs,
             ..Default::default()
         }
     }
@@ -57,33 +52,39 @@ impl Home {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if let Ok(b) = serde_json::to_vec_pretty(&self.folders) {
+            if let Ok(b) = serde_json::to_vec_pretty(&self.docs) {
                 let _ = std::fs::write(p, b);
             }
         }
     }
 
-    /// Met un dossier en tête de la liste (le dernier ouvert en premier).
+    /// Met un document en tête de la liste (le dernier ouvert en premier).
     pub fn remember(&mut self, path: &Path) {
-        self.folders.retain(|f| f != path);
-        self.folders.insert(0, path.to_path_buf());
+        self.docs.retain(|f| f != path);
+        self.docs.insert(0, path.to_path_buf());
+        self.docs.truncate(MAX_RECENT);
         self.save();
         self.info.clear();
     }
 
-    /// Relit les informations des dossiers (en arrière-plan).
-    pub fn refresh(&mut self, ctx: &egui::Context) {
+    fn forget(&mut self, path: &Path) {
+        self.docs.retain(|f| f != path);
+        self.save();
+    }
+
+    /// Relit les informations des documents (en arrière-plan).
+    fn refresh(&mut self, ctx: &egui::Context) {
         if self.info_rx.is_some() {
             return;
         }
-        let folders = self.folders.clone();
+        let docs = self.docs.clone();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let infos = folders
+            let infos = docs
                 .into_iter()
                 .map(|f| {
-                    let i = folder_info(&f);
+                    let i = doc_info(&f);
                     (f, i)
                 })
                 .collect();
@@ -100,273 +101,162 @@ impl Home {
             self.info = infos.into_iter().collect();
             self.info_rx = None;
         }
-        if self.info.is_empty() && !self.folders.is_empty() {
+        if self.info.is_empty() && !self.docs.is_empty() {
             self.refresh(ui.ctx());
         }
         let mut action = None;
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.heading("Mes dossiers");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Ajouter un dossier…").clicked() {
-                    action = Some(Action::Add);
-                }
-            });
+
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            crate::logo::logo(ui, 64.0);
+            ui.add_space(8.0);
+            ui.label(crate::theme::strong("Git Word", 26.0));
+            ui.label(
+                RichText::new("Toutes les versions de ton document Word, côte à côte.")
+                    .size(15.0)
+                    .weak(),
+            );
+            ui.add_space(20.0);
+            let button = egui::Button::new(
+                crate::theme::strong("Ouvrir un document Word…", 16.0).color(Color32::WHITE),
+            )
+            .fill(ORANGE)
+            .corner_radius(10.0)
+            .min_size(Vec2::new(300.0, 46.0));
+            if ui.add_enabled(!busy, button).clicked() {
+                action = Some(Action::Pick);
+            }
+            ui.label(RichText::new("ou glisse-le ici").small().weak());
         });
-        ui.add_space(8.0);
-        if self.folders.is_empty() {
-            ui.add_space(40.0);
+
+        if !self.docs.is_empty() {
+            ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Aucun dossier pour l'instant.").size(16.0));
+                ui.set_max_width(560.0);
+                ui.label(RichText::new("Récents").weak());
+                ui.add_space(4.0);
+                let now = chrono::Utc::now().timestamp();
+                let line = ui.visuals().widgets.noninteractive.bg_stroke;
+                let mut forget = None;
+                for path in self.docs.clone() {
+                    let info = self.info.get(&path).cloned();
+                    let exists = info.as_ref().is_none_or(|i| i.exists);
+                    let row = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .sense(egui::Sense::click())
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let title = crate::theme::strong(name, 15.0);
+                                    ui.label(if exists { title } else { title.weak() });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let text = match &info {
+                                                Some(i) if !i.exists => "introuvable".to_string(),
+                                                Some(DocInfo {
+                                                    versions: n @ 1..,
+                                                    last: Some(t),
+                                                    ..
+                                                }) => format!(
+                                                    "{n} version{} · {}",
+                                                    if *n > 1 { "s" } else { "" },
+                                                    crate::app::ago(now - t)
+                                                ),
+                                                Some(_) => "pas encore suivi".to_string(),
+                                                None => String::new(),
+                                            };
+                                            ui.label(RichText::new(text).small().weak());
+                                        },
+                                    );
+                                });
+                                let dir = path
+                                    .parent()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default();
+                                ui.add(
+                                    egui::Label::new(RichText::new(dir).small().weak()).truncate(),
+                                );
+                                ui.add_space(6.0);
+                            },
+                        )
+                        .response;
+                    if row.hovered() {
+                        ui.painter().rect_filled(
+                            row.rect.expand2(Vec2::new(6.0, 0.0)),
+                            6.0,
+                            ORANGE.gamma_multiply(0.06),
+                        );
+                    }
+                    let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if row.clicked() && !busy {
+                        if exists {
+                            action = Some(Action::Open(path.clone()));
+                        } else {
+                            forget = Some(path.clone());
+                        }
+                    }
+                    row.context_menu(|ui| {
+                        if ui.button("Retirer de la liste").clicked() {
+                            forget = Some(path.clone());
+                        }
+                    });
+                    ui.painter()
+                        .hline(row.rect.x_range(), row.rect.bottom(), line);
+                }
+                if let Some(p) = forget {
+                    self.forget(&p);
+                }
+                ui.add_space(6.0);
                 ui.label(
-                    "Ajoute un dossier de documents Word pour commencer à suivre ses versions.",
+                    RichText::new("Clic droit sur un document pour le retirer de la liste.")
+                        .small()
+                        .weak(),
                 );
             });
-            return action;
         }
-
-        let mut remove = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .max_height(ui.available_height() - 70.0)
-            .show(ui, |ui| {
-                for f in self.folders.clone() {
-                    let info = self.info.get(&f).cloned();
-                    crate::theme::card(ui.visuals())
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let mut on = self.selected.contains(&f);
-                                if ui
-                                    .checkbox(&mut on, "")
-                                    .on_hover_text("Choisir ce dossier pour « Extraire en PDF »")
-                                    .changed()
-                                {
-                                    if on {
-                                        self.selected.insert(f.clone());
-                                    } else {
-                                        self.selected.remove(&f);
-                                    }
-                                }
-                                ui.vertical(|ui| {
-                                    let name = f.file_name().map_or_else(
-                                        || f.display().to_string(),
-                                        |n| n.to_string_lossy().into_owned(),
-                                    );
-                                    ui.label(RichText::new(name).strong().size(15.0));
-                                    ui.label(RichText::new(f.display().to_string()).small().weak());
-                                    ui.label(describe(info.as_ref()));
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .button("Retirer de la liste")
-                                            .on_hover_text(
-                                                "Le dossier et son historique ne sont pas touchés.",
-                                            )
-                                            .clicked()
-                                        {
-                                            remove = Some(f.clone());
-                                        }
-                                        let exists = info.as_ref().is_none_or(|i| i.exists);
-                                        if ui
-                                            .add_enabled(
-                                                exists && !busy,
-                                                egui::Button::new("Renommer…"),
-                                            )
-                                            .clicked()
-                                        {
-                                            let name =
-                                                f.file_name().map_or_else(String::new, |n| {
-                                                    n.to_string_lossy().into_owned()
-                                                });
-                                            self.renaming = Some((f.clone(), name));
-                                            self.rename_error = None;
-                                        }
-                                        if ui
-                                            .add_enabled(exists, egui::Button::new("Ouvrir"))
-                                            .clicked()
-                                        {
-                                            action = Some(Action::Open(f.clone()));
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
-            });
-        if let Some(r) = remove {
-            self.folders.retain(|f| *f != r);
-            self.selected.remove(&r);
-            self.save();
-        }
-
-        if let Some(a) = self.rename_window(ui.ctx()) {
-            action = Some(a);
-        }
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            let n = self.selected.len();
-            if ui.small_button("Tout choisir").clicked() {
-                self.selected = self.folders.iter().cloned().collect();
-            }
-            if ui.small_button("Aucun").clicked() {
-                self.selected.clear();
-            }
-            ui.add_space(12.0);
-            let label = RichText::new(format!("Extraire en PDF ({n} dossier{})", if n > 1 { "s" } else { "" }))
-                .color(egui::Color32::WHITE)
-                .strong();
-            if ui
-                .add_enabled(
-                    n > 0 && !busy,
-                    egui::Button::new(label).fill(ORANGE).min_size(Vec2::new(0.0, 30.0)),
-                )
-                .on_hover_text("Met en PDF la dernière version nommée (ex. « Version 2.0 ») de chaque document des dossiers choisis.")
-                .clicked()
-            {
-                action = Some(Action::Extract(self.selected.iter().cloned().collect()));
-            }
-        });
         action
     }
 }
 
-impl Home {
-    fn rename_window(&mut self, ctx: &egui::Context) -> Option<Action> {
-        let (path, text) = self.renaming.as_mut()?;
-        let (mut close, mut go) = (false, false);
-        egui::Window::new("Renommer le dossier")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label("Nouveau nom du dossier (son historique le suit) :");
-                ui.add(egui::TextEdit::singleline(text).desired_width(320.0));
-                ui.label(
-                    RichText::new("Ferme d'abord les documents de ce dossier ouverts dans Word.")
-                        .small()
-                        .weak(),
-                );
-                if let Some(e) = &self.rename_error {
-                    ui.colored_label(egui::Color32::from_rgb(0xdc, 0x26, 0x26), e);
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Annuler").clicked() {
-                        close = true;
-                    }
-                    if ui.button(RichText::new("Renommer").strong()).clicked() {
-                        go = true;
-                    }
-                });
-            });
-        let mut out = None;
-        if go {
-            let name = text.trim().to_string();
-            let target = path.with_file_name(&name);
-            if name.is_empty() || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
-                self.rename_error = Some("Ce nom n'est pas permis.".into());
-            } else if target == *path {
-                close = true;
-            } else if target.exists() {
-                self.rename_error = Some(format!("« {name} » existe déjà à cet endroit."));
-            } else {
-                match std::fs::rename(&*path, &target) {
-                    Ok(()) => {
-                        let old = path.clone();
-                        for f in &mut self.folders {
-                            if *f == old {
-                                *f = target.clone();
-                            }
-                        }
-                        if self.selected.remove(&old) {
-                            self.selected.insert(target.clone());
-                        }
-                        self.save();
-                        self.info.clear();
-                        out = Some(Action::Renamed(old, target));
-                        close = true;
-                    }
-                    Err(e) => {
-                        self.rename_error = Some(format!(
-                            "Impossible de renommer (un document est peut-être ouvert) : {e}"
-                        ))
-                    }
-                }
-            }
-        }
-        if close {
-            self.renaming = None;
-        }
-        out
-    }
+/// Vrai pour un document Word (.docx).
+pub fn is_word(p: &Path) -> bool {
+    p.extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("docx"))
 }
 
-fn describe(info: Option<&FolderInfo>) -> RichText {
-    let Some(i) = info else {
-        return RichText::new("…").weak();
+fn doc_info(f: &Path) -> DocInfo {
+    let mut info = DocInfo {
+        exists: f.is_file(),
+        ..Default::default()
     };
-    if !i.exists {
-        return RichText::new("Dossier introuvable (déplacé ou renommé ? Ajoute-le à nouveau)")
-            .color(egui::Color32::from_rgb(0xdc, 0x26, 0x26));
-    }
-    if !i.tracked {
-        return RichText::new("Pas encore suivi").weak();
-    }
-    let mut s = format!(
-        "{} document{} · {} sauvegarde{}",
-        i.docs,
-        if i.docs > 1 { "s" } else { "" },
-        i.versions,
-        if i.versions > 1 { "s" } else { "" }
-    );
-    match &i.last_tag {
-        Some((t, when)) => s.push_str(&format!(
-            " · dernière version nommée : {t} ({})",
-            day(*when)
-        )),
-        None => s.push_str(" · aucune version nommée"),
-    }
-    RichText::new(s)
-}
-
-fn day(secs: i64) -> String {
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%d/%m/%Y")
-                .to_string()
-        })
-        .unwrap_or_default()
-}
-
-fn folder_info(f: &Path) -> FolderInfo {
-    let exists = f.is_dir();
-    let Some(store) = exists.then(|| Store::open(f)).flatten() else {
-        return FolderInfo {
-            exists,
-            ..Default::default()
-        };
+    let (Some(dir), Some(name)) = (f.parent(), f.file_name().and_then(|n| n.to_str())) else {
+        return info;
     };
-    let versions = store.versions().unwrap_or_default();
-    FolderInfo {
-        exists,
-        tracked: true,
-        docs: versions.first().map_or(0, |v| v.files.len()),
-        versions: versions.len(),
-        last_tag: versions
+    if let Some(store) = Store::open(dir)
+        && let Ok(versions) = store.versions()
+    {
+        let meta = store.meta();
+        let mine: Vec<_> = versions
             .iter()
-            .find_map(|v| v.tag.clone().map(|t| (t, v.created))),
+            .filter(|v| meta.entry_in(name, v).is_some())
+            .collect();
+        info.versions = mine.len();
+        info.last = mine.first().map(|v| v.created);
     }
+    info
 }
 
-/// Où l'on retient la liste des dossiers.
+/// Où l'on retient la liste des documents récents.
 fn config_path() -> Option<PathBuf> {
-    Some(config_dir()?.join("dossiers.json"))
+    Some(config_dir()?.join("documents.json"))
 }
 
 /// Le dossier des réglages de Git Word.
