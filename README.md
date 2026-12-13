@@ -2,12 +2,12 @@
 
 # Git Word
 
-Versionnage visuel de documents Word : on ouvre un dossier, on voit côte à côte l'ancienne et la nouvelle version
-de chaque document (texte, tableaux, images), on sauvegarde une version, on étiquette « Version 2.0 », on revient
-en arrière ou on exporte en Word ou en PDF.
+Versionnage visuel d'un document Word : on ouvre (ou glisse) un document, on voit côte à côte l'ancienne et la
+nouvelle version (texte, tableaux, images), on enregistre une version, on étiquette « Version 2.0 », on revient
+en arrière ou on exporte en Word ou en PDF. Git Word suit un document à la fois.
 
-Application de bureau en Rust (egui) pour Windows, macOS et Linux. L'historique de chaque dossier est rangé dans un
-dossier caché `.gitword`.
+Application de bureau en Rust (egui) pour Windows, macOS et Linux. L'historique est rangé dans un dossier caché
+`.gitword` à côté du document.
 
 ## Organisation
 
