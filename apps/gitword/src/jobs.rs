@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
 use gitword_core::{Scan, scan_word_files};
-use gitword_diff::{Row, Summary};
+use gitword_diff::Row;
 use gitword_store::{DocMeta, Status, Store, Version};
 
 /// Tout ce qu'on sait d'un dossier après l'avoir analysé.
@@ -68,7 +68,6 @@ pub struct DiffResult {
     pub left: Side,
     pub right: Side,
     pub rows: Vec<Row>,
-    pub summary: Summary,
 }
 
 pub enum Msg {
@@ -503,23 +502,13 @@ pub fn align_blocks(a: &[(u64, Vec<Strip>)], b: &[(u64, Vec<Strip>)]) -> Vec<Ali
             }
             k += 1;
         }
-        let pairs = gone.len().min(new.len());
-        for t in 0..pairs {
-            rows.push(AlignedRow {
-                left: a[gone[t]].1.clone(),
-                right: b[new[t]].1.clone(),
-                changed: true,
-            });
-        }
-        let rest_l: Vec<Strip> = gone[pairs..].iter().flat_map(|&x| a[x].1.clone()).collect();
-        let rest_r: Vec<Strip> = new[pairs..].iter().flat_map(|&y| b[y].1.clone()).collect();
-        if !rest_l.is_empty() || !rest_r.is_empty() {
-            rows.push(AlignedRow {
-                left: rest_l,
-                right: rest_r,
-                changed: true,
-            });
-        }
+        // Tout le passage changé sur une seule rangée : les deux côtés se suivent d'un bloc,
+        // et seul le plus court se termine par une zone grise.
+        rows.push(AlignedRow {
+            left: gone.iter().flat_map(|&x| a[x].1.clone()).collect(),
+            right: new.iter().flat_map(|&y| b[y].1.clone()).collect(),
+            changed: true,
+        });
     }
     rows
 }
@@ -577,14 +566,13 @@ pub fn diff(
         };
         let (pa, sa) = gitword_diff::paragraphs_indexed(&xa);
         let (pb, sb) = gitword_diff::paragraphs_indexed(&xb);
-        let (rows, summary) = gitword_diff::compare(&pa, &pb, 2);
+        let (rows, _) = gitword_diff::compare(&pa, &pb, 2);
         let (ca, cb) = gitword_diff::changed_paragraphs(&pa, &pb);
         let _ = tx.send(Msg::Diff(Ok(DiffResult {
             rel: rel.clone(),
             left,
             right,
             rows,
-            summary,
         })));
         ctx2.request_repaint();
         // Les deux mises en page en parallèle.

@@ -42,6 +42,8 @@ pub struct PageView {
     pub continuous: bool,
     /// Nombre de changements vus à la dernière image (pour la navigation dans l'en-tête).
     count: usize,
+    /// Largeur des images nettes en cours.
+    px: Option<u32>,
 }
 
 impl Default for PageView {
@@ -59,6 +61,7 @@ impl Default for PageView {
             count: 0,
             continuous: true,
             previous: HashMap::new(),
+            px: None,
         }
     }
 }
@@ -250,7 +253,14 @@ impl PageView {
 
         let ppp = ui.ctx().pixels_per_point();
         // Par paliers de 256 px : un petit changement de largeur ne refait pas toutes les images.
-        let px = (((page_w * ppp) / 256.0).ceil() * 256.0).clamp(512.0, 1792.0) as u32;
+        // Avec un peu d'hystérésis : une largeur qui hésite au bord d'un palier (barre de
+        // défilement, panneau qui bouge d'un pixel) ne fait pas refaire les images en boucle.
+        let raw = page_w * ppp;
+        let px = match self.px {
+            Some(cur) if raw <= cur as f32 + 48.0 && raw > cur as f32 - 256.0 - 48.0 => cur,
+            _ => ((raw / 256.0).ceil() * 256.0).clamp(512.0, 1792.0) as u32,
+        };
+        self.px = Some(px);
         let mut area = egui::ScrollArea::vertical()
             .id_salt("pages-liees")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)

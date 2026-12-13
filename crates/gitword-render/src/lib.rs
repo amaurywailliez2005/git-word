@@ -86,7 +86,6 @@ impl Laid {
         use wordcraft_doc::StoryRef;
         use wordcraft_layout::Placed;
         let mut bands: Vec<Band> = Vec::new();
-        let mut media: HashMap<u32, Vec<String>> = HashMap::new();
         for (page, pg) in self.layout.pages.iter().enumerate() {
             // Haut de chaque bloc sur cette page, et bas du contenu.
             let mut tops: HashMap<u32, f32> = HashMap::new();
@@ -117,16 +116,9 @@ impl Laid {
                     } => (table.0.first().copied(), rect.y, rect.y + rect.h),
                     Placed::Image {
                         story: StoryRef::Body,
-                        path,
-                        media: m,
                         rect,
                         ..
-                    } => {
-                        if let Some(&b) = path.0.first() {
-                            media.entry(b).or_default().push(m.clone());
-                        }
-                        (None, rect.y, rect.y + rect.h)
-                    }
+                    } => (None, rect.y, rect.y + rect.h),
                     _ => continue,
                 };
                 bottom = bottom.max(end);
@@ -200,10 +192,10 @@ impl Laid {
             keys.entry(band.block).or_insert_with(|| {
                 let mut t = texts.get(&band.block).cloned().unwrap_or_default();
                 t.sort();
-                let mut all: String = t.into_iter().map(|(_, s)| s + "\n").collect();
-                for m in media.get(&band.block).into_iter().flatten() {
-                    all.push_str(m);
-                }
+                // Le texte seul : Word renomme ses images à chaque enregistrement et une
+                // image flottante change de paragraphe d'ancrage quand on la déplace, sans
+                // que le contenu change. Une image remplacée reste encadrée en couleur.
+                let all: String = t.into_iter().map(|(_, s)| s + "\n").collect();
                 hash_bytes(all.as_bytes())
             });
         }

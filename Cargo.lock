@@ -1861,6 +1861,7 @@ dependencies = [
  "image",
  "notify",
  "rfd",
+ "serde",
  "serde_json",
  "winresource",
 ]

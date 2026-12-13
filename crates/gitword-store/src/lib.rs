@@ -491,6 +491,52 @@ impl Store {
         self.set_meta(&m)
     }
 
+    /// Vrai si ce document a déjà au moins une version ici.
+    pub fn has_history(&self, rel: &str) -> bool {
+        let meta = self.meta();
+        self.versions()
+            .is_ok_and(|vs| vs.iter().any(|v| meta.entry_in(rel, v).is_some()))
+    }
+
+    /// Reprend l'historique du document `old_rel` d'un autre dossier (document déplacé) :
+    /// chacune de ses versions est recopiée ici, sous le nom `new_rel`, avec son nom, son
+    /// commentaire, son étiquette et sa date. Renvoie le nombre de versions reprises.
+    pub fn import_history(&self, from: &Store, old_rel: &str, new_rel: &str) -> Result<usize> {
+        let meta = from.meta();
+        let mut theirs = from.versions()?;
+        theirs.sort_by_key(|v| v.id);
+        let mut next = self.versions()?.first().map_or(1, |v| v.id + 1);
+        let mut n = 0;
+        for v in theirs {
+            let Some(entry) = meta.entry_in(old_rel, &v) else {
+                continue;
+            };
+            for part in &entry.parts {
+                let to = self.object_path(&part.hash);
+                if !to.exists() {
+                    fs::create_dir_all(to.parent().expect("objets/xx"))?;
+                    let tmp = to.with_extension(format!("tmp{}", std::process::id()));
+                    fs::copy(from.object_path(&part.hash), &tmp)?;
+                    fs::rename(tmp, &to)?;
+                }
+            }
+            self.write_version(&Version {
+                id: next,
+                name: v.name.clone(),
+                comment: v.comment.clone(),
+                tag: v.tag.clone(),
+                created: v.created,
+                files: BTreeMap::from([(new_rel.to_string(), entry.clone())]),
+            })?;
+            next += 1;
+            n += 1;
+        }
+        if let Some(s) = meta.statuses.get(old_rel) {
+            self.set_status(new_rel, Some(*s))?;
+        }
+        Ok(n)
+    }
+
     /// Met un document à la corbeille : il quitte le dossier mais reste dans l'historique
     /// (et une copie est gardée dans `.gitword/corbeille`).
     pub fn trash_document(&self, rel: &str) -> Result<()> {
@@ -663,7 +709,7 @@ fn hide(_dir: &Path) {}
 mod tests {
     use super::*;
 
-    fn docx(text: &str, image: &[u8]) -> Vec<u8> {
+    pub(super) fn docx(text: &str, image: &[u8]) -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());
         {
             let mut z = zip::ZipWriter::new(&mut out);
@@ -682,7 +728,7 @@ mod tests {
         out.into_inner()
     }
 
-    fn tmpdir(name: &str) -> PathBuf {
+    pub(super) fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("gitword-store-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
@@ -780,6 +826,7 @@ mod tests {
 
 #[cfg(test)]
 mod meta_tests {
+    use super::tests::{docx, tmpdir};
     use super::*;
 
     #[test]
@@ -808,6 +855,32 @@ mod meta_tests {
         let st = store.status(Some(&v), &[("A.docx".into(), meta.len(), mtime_of(&meta))]);
         assert_eq!(st["A.docx"], Status::Unchanged);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn historique_suit_le_document_deplace() {
+        let a = tmpdir("deplace-a");
+        let b = tmpdir("deplace-b");
+        let src = Store::init(&a).unwrap();
+        fs::write(a.join("doc.docx"), docx("un", b"img")).unwrap();
+        src.save("v1", "", &["doc.docx".into()], &mut |_, _| {})
+            .unwrap();
+        fs::write(a.join("doc.docx"), docx("deux", b"img")).unwrap();
+        src.save("v2", "", &["doc.docx".into()], &mut |_, _| {})
+            .unwrap();
+        // Le dossier d'arrivée a déjà son propre document.
+        let dst = Store::init(&b).unwrap();
+        fs::write(b.join("autre.docx"), docx("autre", b"x")).unwrap();
+        dst.save("autre", "", &["autre.docx".into()], &mut |_, _| {})
+            .unwrap();
+        assert!(!dst.has_history("doc.docx"));
+        assert_eq!(dst.import_history(&src, "doc.docx", "doc.docx").unwrap(), 2);
+        assert!(dst.has_history("doc.docx"));
+        let vs = dst.versions().unwrap();
+        assert_eq!(vs.len(), 3);
+        assert_eq!(vs[0].name, "v2");
+        let e = vs[0].files.get("doc.docx").unwrap();
+        assert!(dst.rebuild(e).is_ok());
     }
 
     #[test]

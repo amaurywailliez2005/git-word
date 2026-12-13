@@ -153,9 +153,16 @@ pub fn paragraphs_indexed(document_xml: &[u8]) -> (Vec<Para>, Vec<usize>) {
 
 /// Les paragraphes qui diffèrent : (positions dans `old` retirées ou modifiées,
 /// positions dans `new` ajoutées ou modifiées).
+///
+/// Seul le texte compte : une image flottante déplacée change de paragraphe d'ancrage dans le
+/// XML sans que le texte bouge, ce n'est pas un paragraphe modifié. Un paragraphe fait d'une
+/// image seule reste comparé comme « une image ».
 pub fn changed_paragraphs(old: &[Para], new: &[Para]) -> (Vec<usize>, Vec<usize>) {
+    let key = |p: &Para| -> (String, bool) { (p.text.clone(), p.text.is_empty() && p.images > 0) };
+    let (old, new): (Vec<_>, Vec<_>) =
+        (old.iter().map(key).collect(), new.iter().map(key).collect());
     let (mut o, mut n) = (Vec::new(), Vec::new());
-    for op in capture_diff_slices(Algorithm::Patience, old, new) {
+    for op in capture_diff_slices(Algorithm::Patience, &old, &new) {
         match op {
             DiffOp::Equal { .. } => {}
             DiffOp::Delete {
@@ -620,5 +627,18 @@ mod tests {
         let a = vec![para("A"), para("B")];
         let (_, sum) = compare(&a, &a, 3);
         assert!(sum.is_empty());
+    }
+
+    #[test]
+    fn image_deplacee_pas_un_changement() {
+        let p = |t: &str, i: usize| Para {
+            text: t.into(),
+            in_table: false,
+            images: i,
+        };
+        // L'image flottante passe de l'ancrage du 1er paragraphe à celui du 2e.
+        let old = [p("Un", 1), p("Deux", 0)];
+        let new = [p("Un", 0), p("Deux", 1)];
+        assert_eq!(changed_paragraphs(&old, &new), (vec![], vec![]));
     }
 }

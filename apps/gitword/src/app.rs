@@ -18,6 +18,8 @@ use crate::theme::{ORANGE, ORANGE_DARK, status_badge};
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// Après un changement de fichier, on attend que Word ait fini d'écrire.
 const SETTLE: Duration = Duration::from_millis(800);
+/// Écart minimal entre deux analyses déclenchées par Word.
+const MIN_BETWEEN: Duration = Duration::from_secs(4);
 
 struct TagDialog {
     text: String,
@@ -66,6 +68,8 @@ pub struct App {
     text_mode: bool,
     /// Le dossier d'où l'on a ouvert le document, pour y revenir.
     from_folder: Option<PathBuf>,
+    /// Les documents ouverts, en onglets dans la barre du haut (document, dossier d'origine).
+    tabs: Vec<(PathBuf, Option<PathBuf>)>,
     /// Les versions comparées ont été choisies par Git Word (pas par l'utilisateur) : elles
     /// suivent l'état du document (dernière version ↔ maintenant dès qu'il est modifié).
     auto_sides: bool,
@@ -141,21 +145,41 @@ impl App {
         }
     }
 
-    fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
+    fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf, only: Option<String>) {
         self.show_home = false;
         self.folder = Some(path.clone());
-        self.only = None;
+        self.selected = only.clone();
+        self.only = only;
         self.state = None;
-        self.selected = None;
         self.diff = None;
+        self.left = None;
+        self.right = None;
+        self.auto_sides = true;
+        self.pages.clear();
         self.notice = None;
         self.watch(ctx, &path);
         self.job = Some(jobs::analyse(ctx, path, self.only.clone(), false));
     }
 
+    /// Ferme le dernier onglet : retour à l'accueil.
+    fn close_document(&mut self) {
+        self.watcher = None;
+        self.folder = None;
+        self.only = None;
+        self.state = None;
+        self.selected = None;
+        self.diff = None;
+        self.diff_job = None;
+        self.left = None;
+        self.right = None;
+        self.from_folder = None;
+        self.pages.clear();
+        self.show_home = true;
+    }
+
     /// Ouvre un seul document : son dossier est suivi sans les sous-dossiers (sauf s'il
     /// a déjà un historique complet), et seul ce document est affiché.
-    fn open_document(&mut self, ctx: &egui::Context, file: PathBuf) {
+    fn open_document(&mut self, ctx: &egui::Context, file: PathBuf, from: Option<PathBuf>) {
         let (Some(dir), Some(name)) = (
             file.parent().map(|p| p.to_path_buf()),
             file.file_name().and_then(|n| n.to_str()).map(String::from),
@@ -168,12 +192,47 @@ impl App {
             self.notice = Some((format!("Impossible de préparer le dossier : {e}"), false));
             return;
         }
+        // Un document déplacé hors de Git Word : on retrouve son historique à son ancienne place.
+        let mut found = None;
+        if let Some(old) = self.home.moved_from(&file) {
+            match crate::home::take_history(&old, &file) {
+                Ok(n) if n > 0 => {
+                    self.home.moved(&old, &file);
+                    self.tabs.retain(|(f, _)| *f != old);
+                    found = Some((
+                        format!(
+                            "Historique retrouvé : {n} version{} reprise{} de « {} ».",
+                            if n > 1 { "s" } else { "" },
+                            if n > 1 { "s" } else { "" },
+                            old.parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        ),
+                        true,
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    found = Some((format!("Historique non repris : {e}"), false));
+                }
+            }
+        }
         self.home.remember(&file);
-        self.from_folder = None;
-        self.only = Some(name.clone());
-        self.open_folder(ctx, dir);
-        self.only = Some(name.clone());
-        self.selected = Some(name);
+        match self.tabs.iter_mut().find(|(f, _)| *f == file) {
+            Some(t) => t.1 = from.clone().or(t.1.take()),
+            None => self.tabs.push((file.clone(), from.clone())),
+        }
+        self.from_folder = from.or_else(|| {
+            self.tabs
+                .iter()
+                .find(|(f, _)| *f == file)
+                .and_then(|t| t.1.clone())
+        });
+        // Seul ce document : l'analyse ne regarde que lui (son historique à lui seul).
+        self.open_folder(ctx, dir, Some(name));
+        if found.is_some() {
+            self.notice = found;
+        }
     }
 
     /// Surveille le dossier : un enregistrement dans Word relance l'analyse, sans relire
@@ -185,9 +244,17 @@ impl App {
         let c = ctx.clone();
         let w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
             let Ok(ev) = ev else { return };
+            // Une simple lecture (par Git Word lui-même, l'antivirus, OneDrive…) n'est pas un
+            // changement : sinon chaque lecture relancerait une analyse, sans fin.
+            if matches!(ev.kind, notify::EventKind::Access(_)) {
+                return;
+            }
             let relevant = ev.paths.iter().any(|p| {
-                !p.components()
-                    .any(|c| c.as_os_str() == gitword_core::STORE_DIR)
+                !p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("~$"))
+                    && !p
+                        .components()
+                        .any(|c| c.as_os_str() == gitword_core::STORE_DIR)
                     && p.extension().is_some_and(|e| {
                         let e = e.to_string_lossy().to_ascii_lowercase();
                         e == "docx" || e == "doc"
@@ -390,7 +457,8 @@ impl App {
             self.left = Some(l);
             self.right = Some(r);
             self.auto_sides = true;
-            self.start_diff(ctx);
+            // On garde les pages à l'écran jusqu'à l'arrivée des nouvelles : pas de flash.
+            self.refresh_diff(ctx);
             return;
         }
         let uses_now = self.left == Some(Side::Now) || self.right == Some(Side::Now);
@@ -514,6 +582,86 @@ fn date(secs: i64) -> String {
 
 /// « il y a 3 jours », comme dans un historique Git.
 /// Demande un document Word à ouvrir.
+/// Un onglet de document dans la barre du haut : (le nom, la croix pour le fermer).
+fn doc_tab(ui: &mut egui::Ui, i: usize, name: &str, on: bool) -> (egui::Response, egui::Response) {
+    let font = egui::FontId::proportional(14.5);
+    let color = if on {
+        ORANGE_DARK
+    } else {
+        ui.visuals().text_color()
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(190.0);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let size = Vec2::new(10.0 + 18.0 + 6.0 + galley.size().x + 4.0 + 22.0 + 4.0, 32.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let x_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - 26.0, rect.min.y),
+        Vec2::new(26.0, rect.height()),
+    );
+    let main_rect = egui::Rect::from_min_max(rect.min, egui::pos2(x_rect.min.x, rect.max.y));
+    let id = ui.make_persistent_id(("onglet", i));
+    let main = ui
+        .interact(main_rect, id.with("doc"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let x = ui
+        .interact(x_rect, id.with("fermer"), egui::Sense::click())
+        .on_hover_text("Fermer");
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let (fill, stroke) = if on {
+            (ORANGE.gamma_multiply(0.10), ORANGE.gamma_multiply(0.6))
+        } else if main.hovered() || x.hovered() {
+            (
+                ui.visuals().widgets.hovered.weak_bg_fill,
+                ui.visuals().widgets.noninteractive.bg_stroke.color,
+            )
+        } else {
+            (
+                Color32::TRANSPARENT,
+                ui.visuals().widgets.noninteractive.bg_stroke.color,
+            )
+        };
+        p.rect(
+            rect,
+            8.0,
+            fill,
+            egui::Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let icon_color = if on {
+            ORANGE
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        crate::icons::paint(
+            p,
+            egui::pos2(rect.min.x + 19.0, rect.center().y),
+            crate::icons::Icon::File,
+            icon_color,
+            Color32::TRANSPARENT,
+        );
+        p.galley(
+            egui::pos2(rect.min.x + 34.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        let c = x_rect.center();
+        if x.hovered() {
+            p.circle_filled(c, 9.0, ui.visuals().widgets.hovered.bg_fill);
+        }
+        let xc = if x.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let s = egui::Stroke::new(1.4, xc);
+        p.line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], s);
+        p.line_segment([c + Vec2::new(-3.5, 3.5), c + Vec2::new(3.5, -3.5)], s);
+    }
+    (main, x)
+}
+
 fn pick_word() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Quel document Word suivre ?")
@@ -542,11 +690,14 @@ fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
         .corner_radius(8.0)
         .inner_margin(Vec2::new(6.0, 1.0))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .size(11.0)
-                    .family(crate::theme::strong_family())
-                    .color(color),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(11.0)
+                        .family(crate::theme::strong_family())
+                        .color(color),
+                )
+                .extend(),
             );
         });
 }
@@ -602,7 +753,7 @@ impl App {
             if path.is_dir() {
                 self.home.open_folder(&path);
             } else if path.is_file() {
-                self.open_document(&ctx, path);
+                self.open_document(&ctx, path, None);
             }
         }
         // Un document Word lâché sur la fenêtre s'ouvre, où qu'on soit.
@@ -614,7 +765,7 @@ impl App {
                 .find(|p| crate::home::is_word(p))
         }) && !self.busy()
         {
-            self.open_document(&ctx, p);
+            self.open_document(&ctx, p, None);
         }
         if let Some(rx) = &self.update_rx
             && let Ok(r) = rx.try_recv()
@@ -660,11 +811,14 @@ impl App {
             } else {
                 Duration::from_secs(5)
             };
-            if settled || t.elapsed() >= every {
+            // Word (et l'enregistrement automatique de OneDrive) écrit souvent : au plus une
+            // analyse toutes les quelques secondes.
+            let calm = t.elapsed() >= MIN_BETWEEN;
+            if (settled && calm) || t.elapsed() >= every {
                 self.touched.store(0, Ordering::Relaxed);
                 self.job = Some(jobs::analyse(&ctx, folder.clone(), self.only.clone(), true));
             } else if touched > 0 {
-                ctx.request_repaint_after(SETTLE);
+                ctx.request_repaint_after(SETTLE.max(MIN_BETWEEN.saturating_sub(t.elapsed())));
             } else {
                 ctx.request_repaint_after(every - t.elapsed().min(every));
             }
@@ -680,12 +834,11 @@ impl App {
             });
             match action {
                 Some(crate::home::Action::Open(p, dir)) => {
-                    self.open_document(&ctx, p);
-                    self.from_folder = dir;
+                    self.open_document(&ctx, p, dir);
                 }
                 Some(crate::home::Action::Pick) => {
                     if let Some(p) = pick_word() {
-                        self.open_document(&ctx, p);
+                        self.open_document(&ctx, p, None);
                     }
                 }
                 Some(crate::home::Action::PickFolder) => {
@@ -695,6 +848,9 @@ impl App {
                     {
                         self.home.open_folder(&d);
                     }
+                }
+                Some(crate::home::Action::Notice(text, ok)) => {
+                    self.notice = Some((text, ok));
                 }
                 Some(crate::home::Action::Pdf(paths)) => {
                     // Un dossier coché donne tous ses documents Word.
@@ -793,8 +949,17 @@ impl App {
                             ui.horizontal(|ui| {
                                 logo(ui, 26.0);
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(crate::theme::strong("Git", 17.0));
-                                ui.label(crate::theme::strong("Word", 17.0).color(ORANGE));
+                                // Non sélectionnables : un clic sur le nom ramène aussi à l'accueil.
+                                ui.add(
+                                    egui::Label::new(crate::theme::strong("Git", 17.0))
+                                        .selectable(false),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        crate::theme::strong("Word", 17.0).color(ORANGE),
+                                    )
+                                    .selectable(false),
+                                );
                             });
                         })
                         .response
@@ -811,63 +976,145 @@ impl App {
                         });
                         return;
                     }
-                    // Pastille : le document (ou dossier) ouvert ; un clic ouvre le menu.
-                    let (icon, name) = match (&self.folder, &self.only) {
-                        (Some(_), Some(o)) => (
-                            Icon::File,
-                            match &self.from_folder {
-                                Some(d) => format!(
-                                    "{} › {o}",
-                                    d.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default()
-                                ),
-                                None => o.clone(),
-                            },
-                        ),
-                        (Some(f), None) => (
-                            Icon::Folder,
-                            f.file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| f.display().to_string()),
-                        ),
-                        (None, _) => (Icon::Home, "Ouvrir…".to_string()),
-                    };
-                    let icon = if self.show_home { Icon::Home } else { icon };
-                    let on = self.folder.is_some() && !self.show_home;
-                    let chip = egui::Frame::new()
-                        .fill(if on {
-                            ORANGE.gamma_multiply(0.10)
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6)))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                                crate::icons::paint(
-                                    ui.painter(),
-                                    r.center(),
-                                    icon,
-                                    ORANGE,
-                                    Color32::TRANSPARENT,
-                                );
-                                ui.label(crate::theme::strong(name, 15.0).color(ORANGE_DARK));
-                                ui.label(RichText::new("⏷").small().color(ORANGE_DARK));
+                    let mut pick = 0;
+                    let chip = if self.only.is_some() && !self.tabs.is_empty() {
+                        // Les documents ouverts, en onglets. Un clic sur un autre onglet y passe ;
+                        // un clic sur l'onglet actif ouvre le menu ; la croix le ferme.
+                        let current = match (&self.folder, &self.only) {
+                            (Some(f), Some(o)) => Some(f.join(o)),
+                            _ => None,
+                        };
+                        let busy = self.busy();
+                        let mut switch = None;
+                        let mut close = None;
+                        let mut active = None;
+                        let room = (ui.available_width() - 260.0).max(160.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("onglets")
+                            .max_width(room)
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for (i, (file, _)) in self.tabs.iter().enumerate() {
+                                        let on = current.as_ref() == Some(file);
+                                        let name = file
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        let (main, x) =
+                                            doc_tab(ui, i, &name, on && !self.show_home);
+                                        let main = main.on_hover_text(file.display().to_string());
+                                        if on {
+                                            if self.show_home {
+                                                if main.clicked() {
+                                                    self.show_home = false;
+                                                }
+                                            } else {
+                                                active = Some(main);
+                                            }
+                                        } else if main.clicked() && !busy {
+                                            switch = Some(i);
+                                        }
+                                        if x.clicked() && !busy {
+                                            close = Some(i);
+                                        }
+                                    }
+                                });
                             });
-                        })
-                        .response;
-                    let chip = ui
-                        .interact(
+                        if crate::icons::button(
+                            ui,
+                            Icon::Plus,
+                            ORANGE,
+                            "Ouvrir un autre document Word",
+                        )
+                        .clicked()
+                            && !busy
+                        {
+                            pick = 1;
+                        }
+                        if let Some(i) = switch {
+                            let (file, from) = self.tabs[i].clone();
+                            self.open_document(ctx, file, from);
+                        }
+                        if let Some(i) = close {
+                            let was_on = current.as_ref() == Some(&self.tabs[i].0);
+                            self.tabs.remove(i);
+                            if was_on {
+                                match self
+                                    .tabs
+                                    .get(i.min(self.tabs.len().saturating_sub(1)))
+                                    .cloned()
+                                {
+                                    Some((file, from)) => self.open_document(ctx, file, from),
+                                    None => self.close_document(),
+                                }
+                            }
+                        }
+                        match active {
+                            Some(r) => r,
+                            None => ui.allocate_response(Vec2::ZERO, egui::Sense::hover()),
+                        }
+                    } else {
+                        // Pastille : le document (ou dossier) ouvert ; un clic ouvre le menu.
+                        let (icon, name) = match (&self.folder, &self.only) {
+                            (Some(_), Some(o)) => (
+                                Icon::File,
+                                match &self.from_folder {
+                                    Some(d) => format!(
+                                        "{} › {o}",
+                                        d.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default()
+                                    ),
+                                    None => o.clone(),
+                                },
+                            ),
+                            (Some(f), None) => (
+                                Icon::Folder,
+                                f.file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| f.display().to_string()),
+                            ),
+                            (None, _) => (Icon::Home, "Ouvrir…".to_string()),
+                        };
+                        let icon = if self.show_home { Icon::Home } else { icon };
+                        let on = self.folder.is_some() && !self.show_home;
+                        let chip = egui::Frame::new()
+                            .fill(if on {
+                                ORANGE.gamma_multiply(0.10)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6)))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    crate::icons::paint(
+                                        ui.painter(),
+                                        r.center(),
+                                        icon,
+                                        ORANGE,
+                                        Color32::TRANSPARENT,
+                                    );
+                                    ui.label(crate::theme::strong(name, 15.0).color(ORANGE_DARK));
+                                });
+                            })
+                            .response;
+                        ui.interact(
                             chip.rect,
                             ui.make_persistent_id("pastille"),
                             egui::Sense::click(),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let mut pick = 0;
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    };
                     egui::Popup::menu(&chip).show(|ui| {
                         if self.folder.is_some() && self.show_home {
                             if ui.button("Revenir au document").clicked() {
@@ -911,7 +1158,7 @@ impl App {
                     if pick == 1
                         && let Some(path) = pick_word()
                     {
-                        self.open_document(ctx, path);
+                        self.open_document(ctx, path, None);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1122,6 +1369,17 @@ impl App {
         }
         let q = self.history_query.trim().to_lowercase();
         let selected = self.selected.clone();
+        let busy = self.busy();
+        let modified_now = selected
+            .as_ref()
+            .is_some_and(|r| self.status_of(r) != Status::Unchanged);
+        let open_in_word = self.state.as_ref().is_some_and(|s| {
+            s.scan
+                .files
+                .iter()
+                .any(|f| Some(&f.relative) == selected.as_ref() && f.open_in_word)
+        });
+        let mut restore = None;
         let mut compare = None;
         let mut need_doc = false;
         let now = chrono::Utc::now().timestamp();
@@ -1146,27 +1404,74 @@ impl App {
                         }
                     }
                     shown += 1;
+                    let has_doc = selected
+                        .as_ref()
+                        .is_some_and(|rel| self.entry(rel, v).is_some());
+                    // « Revenir » sur chaque version, sauf la version actuelle d'un document
+                    // qui n'a pas bougé depuis.
+                    let can_restore = has_doc && (i > 0 || modified_now);
                     let row = ui
                         .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
                             ui.set_width(ui.available_width());
                             ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(crate::theme::strong(v.name.as_str(), 14.0));
-                                if let Some(t) = &v.tag
-                                    && t != &v.name
-                                {
+                            ui.horizontal(|ui| {
+                                if let Some(t) = &v.tag {
                                     badge(ui, t, Color32::from_rgb(0xb4, 0x53, 0x09));
-                                } else if v.tag.is_some() {
-                                    badge(ui, "version", Color32::from_rgb(0xb4, 0x53, 0x09));
+                                }
+                                if v.tag.as_deref() != Some(v.name.as_str()) {
+                                    ui.add(
+                                        egui::Label::new(crate::theme::strong(
+                                            v.name.as_str(),
+                                            14.0,
+                                        ))
+                                        .truncate(),
+                                    );
                                 }
                             });
-                            let mut sub = ago(now - v.created);
-                            if i == 0 {
-                                sub.push_str(" · version actuelle");
-                            }
-                            ui.label(RichText::new(sub).small().weak());
+                            // Le bouton d'abord (à droite), la date prend la place qui reste.
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 24.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if can_restore
+                                        && ui
+                                            .add_enabled(
+                                                !busy && !open_in_word,
+                                                egui::Button::new(
+                                                    RichText::new("Revenir à celle-ci").small(),
+                                                ),
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Ferme d'abord le document dans Word.",
+                                            )
+                                            .clicked()
+                                    {
+                                        restore = Some(v.id);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let mut sub = ago(now - v.created);
+                                            if i == 0 {
+                                                sub.push_str(if modified_now {
+                                                    " · la dernière"
+                                                } else {
+                                                    " · actuelle"
+                                                });
+                                            }
+                                            ui.add(
+                                                egui::Label::new(RichText::new(sub).small().weak())
+                                                    .truncate(),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
                             if !v.comment.is_empty() {
-                                ui.label(RichText::new(&v.comment).small().italics());
+                                ui.add(
+                                    egui::Label::new(RichText::new(&v.comment).small().italics())
+                                        .truncate(),
+                                );
                             }
                             ui.add_space(6.0);
                         })
@@ -1198,7 +1503,10 @@ impl App {
                 false,
             ));
         }
-        if let Some(id) = compare {
+        if let (Some(id), Some(rel)) = (restore, selected.clone()) {
+            let label = self.version_label(Side::Saved(id));
+            self.restore_dialog = Some(RestoreDialog { rel, id, label });
+        } else if let Some(id) = compare {
             self.auto_sides = false;
             self.left = Some(Side::Saved(id));
             self.right = Some(Side::Now);
@@ -1414,7 +1722,7 @@ impl App {
             .diff
             .as_ref()
             .filter(|d| d.rel == rel && d.left == l && d.right == r && l != r);
-        let summary = ready.map(|d| d.summary.sentence());
+        let ready = ready.is_some();
 
         // Barre compacte : Pages / Texte, le résumé, la navigation et le choix des versions.
         ui.horizontal(|ui| {
@@ -1434,30 +1742,19 @@ impl App {
                 self.pages.continuous = mode == 0;
                 self.pages.go_to_current();
             }
-            if let Some(s) = &summary {
-                ui.separator();
-                // Le résumé se coupe (« … ») plutôt que de passer sous les boutons de droite.
-                let room = (ui.available_width() - 500.0).max(60.0);
-                ui.scope(|ui| {
-                    ui.set_max_width(room);
-                    ui.add(egui::Label::new(RichText::new(s).strong()).truncate())
-                        .on_hover_text(s.as_str());
-                });
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let arrow = if self.versions_open { "⏶" } else { "⏷" };
-                let text = format!(
-                    "{}  →  {}  {arrow}",
-                    self.version_label(l),
-                    self.version_label(r)
-                );
+                let text = if self.versions_open {
+                    "Fermer".to_string()
+                } else {
+                    format!("{}  →  {}", self.version_label(l), self.version_label(r))
+                };
                 if ui
                     .add(egui::Button::new(RichText::new(text).small()))
                     .clicked()
                 {
                     self.versions_open = !self.versions_open;
                 }
-                if summary.is_some() && !self.text_mode {
+                if ready && !self.text_mode {
                     ui.separator();
                     self.pages.nav(ui);
                 }
@@ -1483,26 +1780,6 @@ impl App {
                             ui.selectable_value(&mut r, *o, self.version_label(*o));
                         }
                     });
-                if let Side::Saved(id) = l {
-                    if open_in_word {
-                        ui.label(
-                            RichText::new("Ferme Word pour revenir à la version de gauche.")
-                                .color(ORANGE_DARK),
-                        );
-                    } else if ui
-                        .add_enabled(
-                            !self.busy(),
-                            egui::Button::new("↶ Revenir à la version de gauche…"),
-                        )
-                        .clicked()
-                    {
-                        self.restore_dialog = Some(RestoreDialog {
-                            rel: rel.clone(),
-                            id,
-                            label: self.version_label(l),
-                        });
-                    }
-                }
             });
         }
         // Seul un vrai choix dans les menus change la comparaison.

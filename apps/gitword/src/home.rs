@@ -12,7 +12,15 @@ use gitword_store::Store;
 use crate::theme::ORANGE;
 
 /// Combien de documents et dossiers récents on retient.
-const MAX_RECENT: usize = 16;
+const MAX_RECENT: usize = 60;
+
+/// Ce qu'on retient entre deux lancements.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Saved {
+    recent: Vec<PathBuf>,
+    #[serde(default)]
+    pinned: Vec<PathBuf>,
+}
 
 /// Ce qu'on montre d'un document (ou d'un dossier) de la liste.
 #[derive(Clone, Default)]
@@ -33,11 +41,17 @@ pub enum Action {
     PickFolder,
     /// Mettre ces documents en PDF.
     Pdf(Vec<PathBuf>),
+    /// Un message à montrer (réussi ou non).
+    Notice(String, bool),
 }
 
 #[derive(Default)]
 pub struct Home {
     recent: Vec<PathBuf>,
+    /// Documents et dossiers épinglés : toujours en haut, jamais oubliés.
+    pinned: Vec<PathBuf>,
+    /// Le texte de recherche.
+    query: String,
     /// Le dossier ouvert (sa liste de documents), sinon la liste des récents.
     pub folder: Option<PathBuf>,
     folder_docs: Vec<PathBuf>,
@@ -52,12 +66,24 @@ pub struct Home {
 
 impl Home {
     pub fn load() -> Self {
-        let recent = config_path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
+        let bytes = config_path().and_then(|p| std::fs::read(p).ok());
+        let saved = bytes
+            .as_deref()
+            .and_then(|b| {
+                serde_json::from_slice::<Saved>(b).ok().or_else(|| {
+                    // Ancien format : la simple liste des récents.
+                    serde_json::from_slice::<Vec<PathBuf>>(b)
+                        .ok()
+                        .map(|recent| Saved {
+                            recent,
+                            pinned: Vec::new(),
+                        })
+                })
+            })
             .unwrap_or_default();
         Home {
-            recent,
+            recent: saved.recent,
+            pinned: saved.pinned,
             ..Default::default()
         }
     }
@@ -67,7 +93,11 @@ impl Home {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if let Ok(b) = serde_json::to_vec_pretty(&self.recent) {
+            let saved = Saved {
+                recent: self.recent.clone(),
+                pinned: self.pinned.clone(),
+            };
+            if let Ok(b) = serde_json::to_vec_pretty(&saved) {
                 let _ = std::fs::write(p, b);
             }
         }
@@ -84,8 +114,63 @@ impl Home {
 
     fn forget(&mut self, path: &Path) {
         self.recent.retain(|f| f != path);
+        self.pinned.retain(|f| f != path);
         self.checked.remove(path);
         self.save();
+    }
+
+    fn toggle_pin(&mut self, path: &Path) {
+        if self.pinned.iter().any(|f| f == path) {
+            self.pinned.retain(|f| f != path);
+        } else {
+            self.pinned.push(path.to_path_buf());
+        }
+        self.save();
+    }
+
+    /// Un document (ou dossier) a changé de place : la liste le suit.
+    fn replace_path(&mut self, old: &Path, new: &Path) {
+        for list in [&mut self.recent, &mut self.pinned, &mut self.folder_docs] {
+            for f in list.iter_mut() {
+                if f == old {
+                    *f = new.to_path_buf();
+                }
+            }
+        }
+        if self.checked.remove(old) {
+            self.checked.insert(new.to_path_buf());
+        }
+        self.save();
+    }
+
+    /// Un document ouvert pour la première fois ici, mais qui avait un historique ailleurs :
+    /// un document récent du même nom, qui n'est plus à son ancienne place (il a été déplacé
+    /// dans l'Explorateur ou le Finder).
+    pub fn moved_from(&self, file: &Path) -> Option<PathBuf> {
+        let name = file.file_name()?;
+        self.recent
+            .iter()
+            .chain(&self.pinned)
+            .find(|old| {
+                *old != file
+                    && old.file_name() == Some(name)
+                    && !old.exists()
+                    && old
+                        .parent()
+                        .and_then(Store::open)
+                        .is_some_and(|s| s.has_history(&name.to_string_lossy()))
+            })
+            .cloned()
+    }
+
+    /// Après avoir repris l'historique d'un document déplacé : l'ancienne place est oubliée.
+    pub fn moved(&mut self, old: &Path, new: &Path) {
+        self.recent.retain(|f| f != new);
+        self.replace_path(old, new);
+    }
+
+    fn is_pinned(&self, path: &Path) -> bool {
+        self.pinned.iter().any(|f| f == path)
     }
 
     /// Montre ce dossier et ses documents Word.
@@ -95,20 +180,39 @@ impl Home {
         self.folder_docs = word_files(dir);
         self.checked.clear();
         self.info.clear();
+        self.query.clear();
     }
 
     pub fn close_folder(&mut self) {
         self.folder = None;
+        self.query.clear();
         self.checked.clear();
         self.info.clear();
     }
 
-    /// Les lignes affichées : les documents du dossier ouvert, sinon les récents.
+    /// Toutes les lignes possibles : les documents du dossier ouvert, sinon les épinglés
+    /// puis les récents. Les épinglés passent devant.
     fn rows(&self) -> Vec<PathBuf> {
-        match &self.folder {
+        let all: Vec<PathBuf> = match &self.folder {
             Some(_) => self.folder_docs.clone(),
-            None => self.recent.clone(),
-        }
+            None => {
+                let mut v = self.pinned.clone();
+                v.extend(self.recent.iter().filter(|f| !self.is_pinned(f)).cloned());
+                v
+            }
+        };
+        let (mut pinned, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| self.is_pinned(f));
+        pinned.extend(rest);
+        pinned
+    }
+
+    /// Les lignes qui répondent à la recherche.
+    fn shown(&self) -> Vec<PathBuf> {
+        let q = fold(self.query.trim());
+        self.rows()
+            .into_iter()
+            .filter(|f| q.is_empty() || fold(&f.to_string_lossy()).contains(&q))
+            .collect()
     }
 
     /// Relit les informations des lignes (en arrière-plan).
@@ -167,18 +271,25 @@ impl Home {
                         }
                     });
                 });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{} · chaque document a son propre historique",
-                            dir.display()
-                        ))
-                        .small()
-                        .weak(),
-                    )
-                    .truncate(),
-                );
-                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.search(ui);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} · chaque document a son propre historique",
+                                        dir.display()
+                                    ))
+                                    .small()
+                                    .weak(),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+                ui.add_space(8.0);
                 if self.folder_docs.is_empty() {
                     ui.add_space(30.0);
                     ui.label(RichText::new("Aucun document Word dans ce dossier.").weak());
@@ -228,12 +339,17 @@ impl Home {
             ui.label(RichText::new("ou glisse un document ici").small().weak());
         });
 
-        if !self.recent.is_empty() {
+        if !self.recent.is_empty() || !self.pinned.is_empty() {
             ui.add_space(22.0);
             ui.vertical_centered(|ui| {
                 ui.set_max_width(760.0);
-                ui.horizontal(|ui| ui.label(RichText::new("Récents").weak()));
-                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Récents").weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.search(ui);
+                    });
+                });
+                ui.add_space(4.0);
                 self.list(ui, busy, false, &mut action);
             });
         }
@@ -251,17 +367,33 @@ impl Home {
     ) {
         let now = chrono::Utc::now().timestamp();
         let mut forget = None;
+        let mut pin = None;
+        let mut moving = None;
         let mut open_dir = None;
-        let rows = self.rows();
+        let rows = self.shown();
+        if rows.is_empty() {
+            ui.add_space(20.0);
+            ui.label(
+                RichText::new(format!("Rien ne correspond à « {} ».", self.query.trim())).weak(),
+            );
+            return;
+        }
+        let pinned_count = rows.iter().filter(|p| self.is_pinned(p)).count();
         egui::ScrollArea::vertical()
             .id_salt("liste-accueil")
             .max_height((ui.available_height() - 56.0).max(120.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                for path in &rows {
+                for (i, path) in rows.iter().enumerate() {
+                    if pinned_count > 0 && (i == 0 || i == pinned_count) {
+                        let head = if i == 0 { "Épinglés" } else { "Les autres" };
+                        ui.add_space(if i == 0 { 0.0 } else { 6.0 });
+                        ui.horizontal(|ui| ui.label(RichText::new(head).small().weak()));
+                    }
                     let info = self.info.get(path).cloned();
                     let is_dir = path.is_dir();
                     let exists = info.as_ref().is_none_or(|i| i.exists);
+                    let pinned = self.is_pinned(path);
                     egui::Frame::new()
                         .fill(ui.visuals().window_fill)
                         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
@@ -269,82 +401,178 @@ impl Home {
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let mut on = self.checked.contains(path);
-                                if ui
-                                    .add_enabled(exists, egui::Checkbox::without_text(&mut on))
-                                    .changed()
-                                {
-                                    if on {
-                                        self.checked.insert(path.clone());
-                                    } else {
-                                        self.checked.remove(path);
+                            // Les boutons d'abord, à droite : le nom et le chemin prennent la
+                            // place qui reste et se coupent proprement au lieu de passer dessous.
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 38.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if !in_folder && ui.button("Retirer").clicked() {
+                                        forget = Some(path.clone());
                                     }
-                                }
-                                ui.vertical(|ui| {
-                                    let name = path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default();
-                                    let name = if is_dir { format!("📁 {name}") } else { name };
-                                    let title = crate::theme::strong(name, 15.0);
-                                    ui.label(if exists { title } else { title.weak() });
-                                    let mut sub = describe(info.as_ref(), now);
-                                    if !in_folder && let Some(p) = path.parent() {
-                                        sub = format!("{sub}   ·   {}", p.display());
+                                    if ui
+                                        .add_enabled(exists && !busy, egui::Button::new("PDF"))
+                                        .clicked()
+                                    {
+                                        *action = Some(Action::Pdf(vec![path.clone()]));
                                     }
-                                    ui.add(
-                                        egui::Label::new(RichText::new(sub).small().weak())
-                                            .truncate(),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if !in_folder && ui.button("Retirer").clicked() {
-                                            forget = Some(path.clone());
-                                        }
-                                        if ui
-                                            .add_enabled(exists && !busy, egui::Button::new("PDF"))
+                                    if !is_dir
+                                        && ui
+                                            .add_enabled(exists && !busy, egui::Button::new("Déplacer…"))
+                                            .on_hover_text("Le mettre dans un autre dossier, avec tout son historique")
                                             .clicked()
-                                        {
-                                            *action = Some(Action::Pdf(vec![path.clone()]));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                exists && !busy,
-                                                egui::Button::new("Renommer…"),
-                                            )
-                                            .clicked()
-                                        {
-                                            let name = path
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().into_owned())
-                                                .unwrap_or_default();
-                                            self.renaming = Some((path.clone(), name));
-                                            self.rename_error = None;
-                                        }
-                                        let open = egui::Button::new(
-                                            RichText::new("Ouvrir").color(Color32::WHITE),
+                                    {
+                                        moving = Some(path.clone());
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            exists && !busy,
+                                            egui::Button::new("Renommer…"),
                                         )
-                                        .fill(ORANGE);
-                                        if ui.add_enabled(exists && !busy, open).clicked() {
-                                            if is_dir {
-                                                open_dir = Some(path.clone());
-                                            } else {
-                                                *action = Some(Action::Open(
-                                                    path.clone(),
-                                                    self.folder.clone(),
-                                                ));
-                                            }
+                                        .clicked()
+                                    {
+                                        let name = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        self.renaming = Some((path.clone(), name));
+                                        self.rename_error = None;
+                                    }
+                                    let open = egui::Button::new(
+                                        RichText::new("Ouvrir").color(Color32::WHITE),
+                                    )
+                                    .fill(ORANGE);
+                                    if ui.add_enabled(exists && !busy, open).clicked() {
+                                        if is_dir {
+                                            open_dir = Some(path.clone());
+                                        } else {
+                                            *action = Some(Action::Open(
+                                                path.clone(),
+                                                self.folder.clone(),
+                                            ));
                                         }
-                                    },
-                                );
-                            });
+                                    }
+                                    let star = if pinned {
+                                        ORANGE
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    };
+                                    let hover = if pinned {
+                                        "Désépingler"
+                                    } else {
+                                        "Épingler en haut de la liste"
+                                    };
+                                    if crate::icons::button(
+                                        ui,
+                                        crate::icons::Icon::Star(pinned),
+                                        star,
+                                        hover,
+                                    )
+                                    .clicked()
+                                    {
+                                        pin = Some(path.clone());
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let mut on = self.checked.contains(path);
+                                            if ui
+                                                .add_enabled(
+                                                    exists,
+                                                    egui::Checkbox::without_text(&mut on),
+                                                )
+                                                .changed()
+                                            {
+                                                if on {
+                                                    self.checked.insert(path.clone());
+                                                } else {
+                                                    self.checked.remove(path);
+                                                }
+                                            }
+                                            let (r, _) = ui.allocate_exact_size(
+                                                Vec2::splat(20.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let icon = if is_dir {
+                                                crate::icons::Icon::Folder
+                                            } else {
+                                                crate::icons::Icon::File
+                                            };
+                                            crate::icons::paint(
+                                                ui.painter(),
+                                                r.center(),
+                                                icon,
+                                                ui.visuals().weak_text_color(),
+                                                ui.visuals().window_fill,
+                                            );
+                                            ui.vertical(|ui| {
+                                                let name = path
+                                                    .file_name()
+                                                    .map(|n| n.to_string_lossy().into_owned())
+                                                    .unwrap_or_default();
+                                                let title = crate::theme::strong(name, 15.0);
+                                                ui.add(
+                                                    egui::Label::new(if exists {
+                                                        title
+                                                    } else {
+                                                        title.weak()
+                                                    })
+                                                    .truncate(),
+                                                );
+                                                let mut sub = describe(info.as_ref(), now);
+                                                if !in_folder && let Some(p) = path.parent() {
+                                                    sub = format!("{sub}   ·   {}", p.display());
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(sub).small().weak(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        },
+                                    );
+                                },
+                            );
                         });
                     ui.add_space(6.0);
                 }
             });
+        if let Some(p) = pin {
+            self.toggle_pin(&p);
+        }
+        if let Some(old) = moving
+            && let Some(dest) = rfd::FileDialog::new()
+                .set_title("Dans quel dossier mettre ce document ?")
+                .set_directory(old.parent().unwrap_or(Path::new(".")))
+                .pick_folder()
+        {
+            match move_document(&old, &dest) {
+                Ok((new, n)) => {
+                    self.replace_path(&old, &new);
+                    if let Some(dir) = &self.folder {
+                        self.folder_docs = word_files(dir);
+                    }
+                    self.info.clear();
+                    *action = Some(Action::Notice(
+                        format!(
+                            "« {} » est maintenant dans « {} »{}.",
+                            new.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            dest.display(),
+                            match n {
+                                0 => String::new(),
+                                1 => ", avec sa version".into(),
+                                n => format!(", avec ses {n} versions"),
+                            }
+                        ),
+                        true,
+                    ));
+                }
+                Err(e) => *action = Some(Action::Notice(e, false)),
+            }
+        }
         if let Some(p) = forget {
             self.forget(&p);
         }
@@ -391,6 +619,20 @@ impl Home {
                 .weak(),
             );
         });
+    }
+
+    /// Le champ de recherche (par nom ou par chemin).
+    fn search(&mut self, ui: &mut egui::Ui) {
+        // Dans une rangée de droite à gauche : le champ d'abord (à droite), « Effacer » ensuite.
+        ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .id_salt("recherche-accueil")
+                .hint_text("Rechercher un document…")
+                .desired_width(220.0),
+        );
+        if !self.query.is_empty() && ui.small_button("Effacer").clicked() {
+            self.query.clear();
+        }
     }
 
     fn rename_window(&mut self, ctx: &egui::Context) {
@@ -457,6 +699,64 @@ impl Home {
     }
 }
 
+/// Déplace un document dans un autre dossier ; son historique le suit (il est recopié dans
+/// l'historique du dossier d'arrivée). Renvoie la nouvelle place et le nombre de versions.
+fn move_document(old: &Path, dest: &Path) -> Result<(PathBuf, usize), String> {
+    let name = old.file_name().ok_or("Document sans nom.")?;
+    let new = dest.join(name);
+    if old.parent() == Some(dest) {
+        return Ok((new, 0));
+    }
+    if new.exists() {
+        return Err(format!(
+            "Il y a déjà un « {} » dans ce dossier.",
+            name.to_string_lossy()
+        ));
+    }
+    if std::fs::rename(old, &new).is_err() {
+        // Autre disque : copie, puis suppression de l'original.
+        std::fs::copy(old, &new).map_err(|e| format!("Impossible de déplacer : {e}"))?;
+        if let Err(e) = std::fs::remove_file(old) {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!(
+                "Impossible de déplacer (ouvert dans Word ? ferme-le d'abord) : {e}"
+            ));
+        }
+    }
+    let n = take_history(old, &new).map_err(|e| {
+        format!("Le document est déplacé, mais son historique n'a pas pu suivre : {e}")
+    })?;
+    Ok((new, n))
+}
+
+/// Recopie l'historique du document `old` (son ancienne place) pour `new`. Rien à faire
+/// s'il n'en avait pas.
+pub fn take_history(old: &Path, new: &Path) -> Result<usize, String> {
+    let (Some(from_dir), Some(to_dir), Some(old_name), Some(new_name)) = (
+        old.parent(),
+        new.parent(),
+        old.file_name().and_then(|n| n.to_str()),
+        new.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(0);
+    };
+    let Some(from) = Store::open(from_dir).filter(|s| s.has_history(old_name)) else {
+        return Ok(0);
+    };
+    let to = match Store::open(to_dir) {
+        Some(s) => s,
+        None => {
+            gitword_core::make_flat(to_dir).map_err(|e| e.to_string())?;
+            Store::init(to_dir).map_err(|e| e.to_string())?
+        }
+    };
+    if to.has_history(new_name) {
+        return Ok(0);
+    }
+    to.import_history(&from, old_name, new_name)
+        .map_err(|e| e.to_string())
+}
+
 /// Renomme un document (son historique le suit) ou un dossier.
 fn rename(old: &Path, name: &str) -> Result<PathBuf, String> {
     if name.is_empty()
@@ -501,6 +801,22 @@ fn describe(info: Option<&DocInfo>, now: i64) -> String {
         ),
         Some(_) => "pas encore suivi".into(),
     }
+}
+
+/// Pour comparer sans tenir compte des majuscules ni des accents.
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à' | 'â' | 'ä' | 'á' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' | 'í' => 'i',
+            'ô' | 'ö' | 'ó' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' => 'u',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
 }
 
 /// Vrai pour un document Word (.docx), hors fichiers verrou de Word (`~$…`).
