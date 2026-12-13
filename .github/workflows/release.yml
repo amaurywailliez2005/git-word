@@ -69,8 +69,14 @@ jobs:
           mkdir -p dist
           cp "target/release/${{ matrix.exe }}" dist/
 
+      # vpk est un outil .NET : on installe le runtime qu'il demande (le Mac de GitHub n'en a
+      # pas pour sa puce ARM), et la même version de Velopack que celle compilée dans l'app.
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
       - name: Outil Velopack (vpk)
-        run: dotnet tool install -g vpk
+        shell: bash
+        run: dotnet tool install -g vpk --version "1.3.39-g8d2844f"
 
       - name: Versions précédentes (pour des mises à jour plus légères)
         shell: bash
