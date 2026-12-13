@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Numéro de version (ex. 0.2.0)"
+        description: "Numéro de version, ex. 0.3.0 (un « v » devant ou 1.1 sont acceptés)"
         required: true
 
 permissions:
@@ -43,8 +43,21 @@ jobs:
 
       - name: Numéro de version
         shell: bash
+        env:
+          SAISI: ${{ github.event.inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then V="${{ github.event.inputs.version }}"; else V="${GITHUB_REF_NAME#v}"; fi
+          if [ -n "$SAISI" ]; then V="$SAISI"; else V="$GITHUB_REF_NAME"; fi
+          # Tolérant : « V01.1 », « v1.2 », « 1 » deviennent 1.1.0, 1.2.0, 1.0.0.
+          V="$(echo "$V" | tr -d '[:space:]')"
+          V="${V#[vV]}"
+          IFS=. read -r a b c extra <<< "$V"
+          ok='^[0-9]+$'
+          if [ -n "$extra" ] || ! [[ "$a" =~ $ok ]] || ! [[ "${b:-0}" =~ $ok ]] || ! [[ "${c:-0}" =~ $ok ]]; then
+            echo "::error::Numéro de version « $SAISI » illisible. Tape par exemple 0.3.0 (trois nombres séparés par des points)."
+            exit 1
+          fi
+          V="$((10#$a)).$((10#${b:-0})).$((10#${c:-0}))"
+          echo "Version publiée : $V"
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
       - name: Compilation
