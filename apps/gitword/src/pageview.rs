@@ -44,6 +44,9 @@ pub struct PageView {
     count: usize,
     /// Largeur des images nettes en cours.
     px: Option<u32>,
+    /// Navigation d'image en image : l'image affichée, et la hauteur de chaque image.
+    image: usize,
+    image_ys: Vec<f32>,
 }
 
 impl Default for PageView {
@@ -62,6 +65,8 @@ impl Default for PageView {
             continuous: true,
             previous: HashMap::new(),
             px: None,
+            image: 0,
+            image_ys: Vec::new(),
         }
     }
 }
@@ -77,6 +82,40 @@ impl PageView {
         self.scroll_to = [None, None];
         self.count = 0;
         self.previous.clear();
+        self.image = 0;
+        self.image_ys.clear();
+    }
+
+    /// Navigation « Images ◀ 2/7 ▶ » d'image en image, placée dans l'en-tête.
+    pub fn image_nav(&mut self, ui: &mut egui::Ui) {
+        let n = self.image_ys.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.image.min(n - 1);
+        if ui
+            .add_enabled(cur + 1 < n, egui::Button::new("▶").frame(false))
+            .on_hover_text("Image suivante")
+            .clicked()
+        {
+            self.go_to_image(cur + 1);
+        }
+        ui.label(RichText::new(format!("{} / {}", cur + 1, n)).strong());
+        if ui
+            .add_enabled(cur > 0, egui::Button::new("◀").frame(false))
+            .on_hover_text("Image précédente")
+            .clicked()
+        {
+            self.go_to_image(cur - 1);
+        }
+        ui.label(RichText::new("Images").weak());
+    }
+
+    fn go_to_image(&mut self, k: usize) {
+        self.image = k;
+        if let Some(&y) = self.image_ys.get(k) {
+            self.scroll_to = [None, Some(y - 80.0)];
+        }
     }
 
     /// Navigation compacte « ◀ 2/5 ▶ » entre les changements, placée dans l'en-tête.
@@ -98,6 +137,11 @@ impl PageView {
         {
             self.go_to_change(self.change - 1);
         }
+        ui.label(RichText::new("Modifs").weak());
+    }
+
+    pub fn has_images(&self) -> bool {
+        !self.image_ys.is_empty()
     }
 
     pub fn set(&mut self, pages: PagesResult) {
@@ -249,6 +293,24 @@ impl PageView {
         let total = y + 40.0;
         row_top.push(y);
 
+        // Où est chaque image (à droite, plus celles qui n'existent qu'à gauche), pour aller
+        // de l'une à l'autre.
+        let mut ys: Vec<f32> = Vec::new();
+        for (side, imgs) in pages.images.iter().enumerate() {
+            for im in imgs {
+                if side == 0 && im.kind != jobs::ImgKind::Alone && pages.right.laid.is_some() {
+                    continue;
+                }
+                if let Some((r, off)) = jobs::locate(source, side, im.page, (im.y0 + im.y1) / 2.0) {
+                    let half = (im.y1 - im.y0) / 2.0;
+                    ys.push(row_top[r] + (off - half).max(0.0) * k(side, im.page));
+                }
+            }
+        }
+        ys.sort_by(f32::total_cmp);
+        ys.dedup_by(|a, b| (*a - *b).abs() < 30.0);
+        self.image_ys = ys;
+
         self.count = n;
 
         let ppp = ui.ctx().pixels_per_point();
@@ -339,6 +401,40 @@ impl PageView {
                                 painter.rect_filled(r, 0.0, Color32::WHITE);
                             }
                         }
+                        // Une image déplacée : un cadre bleu et une étiquette, des deux côtés.
+                        let kk = k(side, st.page);
+                        for im in pages.images[side].iter().filter(|im| {
+                            im.kind == jobs::ImgKind::Moved
+                                && im.page == st.page
+                                && im.y1 > st.y0
+                                && im.y0 < st.y1
+                        }) {
+                            let ir = egui::Rect::from_min_max(
+                                r.min + Vec2::new(im.x0 * kk, (im.y0 - st.y0) * kk),
+                                r.min + Vec2::new(im.x1 * kk, (im.y1 - st.y0) * kk),
+                            )
+                            .intersect(r);
+                            painter.rect_stroke(
+                                ir.expand(2.0),
+                                3.0,
+                                Stroke::new(2.5, MOVED),
+                                egui::StrokeKind::Outside,
+                            );
+                            if im.y0 >= st.y0 {
+                                let font = egui::FontId::proportional(11.5);
+                                let g = painter.layout_no_wrap(
+                                    "image déplacée".into(),
+                                    font,
+                                    Color32::WHITE,
+                                );
+                                let tag = egui::Rect::from_min_size(
+                                    ir.min + Vec2::new(4.0, 4.0),
+                                    g.size() + Vec2::new(10.0, 4.0),
+                                );
+                                painter.rect_filled(tag, 4.0, MOVED);
+                                painter.galley(tag.min + Vec2::new(5.0, 2.0), g, Color32::WHITE);
+                            }
+                        }
                         // En continu, un saut de page n'est qu'un fin pointillé.
                         if *new_page && self.continuous {
                             let y = r.min.y;
@@ -422,6 +518,15 @@ impl PageView {
         }
         let _ = out;
 
+        // L'image affichée suit aussi le défilement.
+        if !self.image_ys.is_empty() && self.scroll_to == [None, None] {
+            let top = view.0 + 80.0;
+            if let Some(k) = self.image_ys.iter().rposition(|&y| y <= top + 150.0) {
+                self.image = k;
+            } else {
+                self.image = 0;
+            }
+        }
         // Le changement affiché suit le défilement.
         if n > 0 && self.scroll_to == [None, None] {
             let mid = (view.0 + view.1) / 2.0;
@@ -542,6 +647,8 @@ impl PageView {
 }
 
 pub const RED: Color32 = Color32::from_rgb(0xdc, 0x26, 0x26);
+/// Les images déplacées.
+pub const MOVED: Color32 = Color32::from_rgb(0x25, 0x63, 0xeb);
 pub const GREEN: Color32 = Color32::from_rgb(0x16, 0xa3, 0x4a);
 /// Largeur de la règle des changements, à droite.
 const RULER: f32 = 14.0;

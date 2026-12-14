@@ -1757,6 +1757,10 @@ impl App {
                 if ready && !self.text_mode {
                     ui.separator();
                     self.pages.nav(ui);
+                    if self.pages.has_images() {
+                        ui.separator();
+                        self.pages.image_nav(ui);
+                    }
                 }
             });
         });

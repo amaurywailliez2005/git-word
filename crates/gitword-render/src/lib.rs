@@ -22,6 +22,20 @@ pub struct Band {
     pub y1: f32,
 }
 
+/// Une image posée sur une page (en points depuis le coin haut gauche de la page).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImagePlace {
+    pub page: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    /// Le nom du fichier de l'image dans le document (`image3.png`).
+    pub media: String,
+    /// Le bloc (paragraphe ou tableau de premier niveau) auquel l'image est ancrée.
+    pub block: Option<u32>,
+}
+
 /// Un document mis en page, prêt à rendre ses pages une à une.
 pub struct Laid {
     doc: wordcraft_doc::Document,
@@ -200,6 +214,43 @@ impl Laid {
             });
         }
         (bands, keys)
+    }
+
+    /// Les images du corps du document, page par page, dans l'ordre de lecture.
+    pub fn images(&self) -> Vec<ImagePlace> {
+        use wordcraft_layout::Placed;
+        let mut out = Vec::new();
+        for (page, pg) in self.layout.pages.iter().enumerate() {
+            let mut here: Vec<ImagePlace> = pg
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Placed::Image {
+                        story: wordcraft_doc::StoryRef::Body,
+                        rect,
+                        media,
+                        path,
+                        ..
+                    } if rect.w > 4.0 && rect.h > 4.0 => Some(ImagePlace {
+                        page,
+                        x0: rect.x,
+                        y0: rect.y,
+                        x1: rect.x + rect.w,
+                        y1: rect.y + rect.h,
+                        media: media
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(media)
+                            .to_string(),
+                        block: path.0.first().copied(),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            here.sort_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
+            out.extend(here);
+        }
+        out
     }
 
     pub fn page_count(&self) -> usize {

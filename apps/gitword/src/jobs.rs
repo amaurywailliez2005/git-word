@@ -303,6 +303,121 @@ pub struct PagesResult {
     pub rows: Vec<AlignedRow>,
     /// Affichage « pages » : les pages entières qui se correspondent, en face.
     pub page_rows: Vec<AlignedRow>,
+    /// Les images de chaque côté (gauche, droite), avec ce qui leur est arrivé.
+    pub images: [Vec<Img>; 2],
+}
+
+/// Ce qui est arrivé à une image entre les deux versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImgKind {
+    /// Au même endroit des deux côtés.
+    Same,
+    /// La même image, ailleurs dans le document (Word a pu tout décaler autour).
+    Moved,
+    /// Présente d'un seul côté (ajoutée, retirée ou remplacée).
+    Alone,
+}
+
+/// Une image sur une page d'un côté.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Img {
+    pub page: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub kind: ImgKind,
+}
+
+/// Où se trouve un point (page, hauteur) dans les rangées : (rangée, hauteur depuis le haut
+/// de la rangée, en points).
+pub fn locate(rows: &[AlignedRow], side: usize, page: usize, y: f32) -> Option<(usize, f32)> {
+    for (i, row) in rows.iter().enumerate() {
+        let strips = if side == 0 { &row.left } else { &row.right };
+        let mut above = 0.0;
+        for st in strips {
+            if st.page == page && st.y0 <= y && y < st.y1 {
+                return Some((i, above + y - st.y0));
+            }
+            above += st.y1 - st.y0;
+        }
+    }
+    None
+}
+
+/// Met en face les images des deux côtés (même contenu) et repère celles qui ont bougé.
+/// Une image déplacée devient un changement à elle seule ; le texte qu'elle a décalé, lui,
+/// n'est pas marqué. Les rangées qui contiennent une image déplacée comptent comme changées.
+pub fn match_images(
+    places: [&[gitword_render::ImagePlace]; 2],
+    hashes: [&[(String, u64)]; 2],
+    blocks: [&std::collections::HashMap<u32, u64>; 2],
+    rows: &mut [AlignedRow],
+    page_rows: &mut [AlignedRow],
+) -> [Vec<Img>; 2] {
+    let hash_of = |side: usize, media: &str| {
+        hashes[side]
+            .iter()
+            .find(|(n, _)| n.rsplit('/').next() == Some(media))
+            .map(|(_, h)| *h)
+    };
+    let mut out: [Vec<Img>; 2] = Default::default();
+    let mut keys: [Vec<Option<u64>>; 2] = Default::default();
+    for side in 0..2 {
+        for p in places[side] {
+            out[side].push(Img {
+                page: p.page,
+                x0: p.x0,
+                y0: p.y0,
+                x1: p.x1,
+                y1: p.y1,
+                kind: ImgKind::Alone,
+            });
+            keys[side].push(hash_of(side, &p.media));
+        }
+    }
+    let mut used = vec![false; out[1].len()];
+    for i in 0..out[0].len() {
+        let Some(h) = keys[0][i] else { continue };
+        // La même image de l'autre côté : la plus proche dans l'ordre de lecture.
+        let mut best: Option<(usize, usize)> = None;
+        for j in 0..out[1].len() {
+            if used[j] || keys[1][j] != Some(h) {
+                continue;
+            }
+            let d = i.abs_diff(j);
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((j, d));
+            }
+        }
+        let Some((j, _)) = best else { continue };
+        used[j] = true;
+        // Déplacée si elle n'est plus ancrée au même paragraphe (même texte). Le texte décalé
+        // autour d'elle ne compte pas : seule l'image change.
+        let key = |side: usize, p: &gitword_render::ImagePlace| {
+            p.block.and_then(|b| blocks[side].get(&b).copied())
+        };
+        let (ka, kb) = (key(0, &places[0][i]), key(1, &places[1][j]));
+        // Les deux paragraphes d'ancrage existent des deux côtés : l'image a changé de
+        // paragraphe. (Si son paragraphe a été réécrit, c'est lui le changement, pas l'image.)
+        let exists =
+            |side: usize, k: Option<u64>| k.is_some_and(|k| blocks[side].values().any(|v| *v == k));
+        let moved = ka != kb && exists(1, ka) && exists(0, kb);
+        let kind = if moved { ImgKind::Moved } else { ImgKind::Same };
+        out[0][i].kind = kind;
+        out[1][j].kind = kind;
+    }
+    // Les rangées touchées par une image déplacée, ajoutée ou retirée.
+    for list in [rows, page_rows] {
+        for (side, imgs) in out.iter().enumerate() {
+            for im in imgs.iter().filter(|im| im.kind != ImgKind::Same) {
+                if let Some((r, _)) = locate(list, side, im.page, (im.y0 + im.y1) / 2.0) {
+                    list[r].changed = true;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Un morceau de page : de `y0` à `y1` (en points) de la page `page`.
@@ -601,14 +716,28 @@ pub fn diff(
         let result = match (l, r) {
             (Ok(left), Ok(right)) => {
                 let blocks = |p: &PagesSide| p.laid.as_deref().map(blocks_of).unwrap_or_default();
-                let rows = align_blocks(&blocks(&left), &blocks(&right));
-                let page_rows = whole_pages(&left, &right, &rows);
+                let mut rows = align_blocks(&blocks(&left), &blocks(&right));
+                let mut page_rows = whole_pages(&left, &right, &rows);
+                let places =
+                    |p: &PagesSide| p.laid.as_deref().map(|l| l.images()).unwrap_or_default();
+                let (pl, pr) = (places(&left), places(&right));
+                let keys =
+                    |p: &PagesSide| p.laid.as_deref().map(|l| l.bands().1).unwrap_or_default();
+                let (kl, kr) = (keys(&left), keys(&right));
+                let images = match_images(
+                    [&pl, &pr],
+                    [&ma, &mb],
+                    [&kl, &kr],
+                    &mut rows,
+                    &mut page_rows,
+                );
                 Ok(PagesResult {
                     rel,
                     left,
                     right,
                     rows,
                     page_rows,
+                    images,
                 })
             }
             (Err(e), _) | (_, Err(e)) => Err(e),

@@ -394,43 +394,55 @@ impl Home {
                     let is_dir = path.is_dir();
                     let exists = info.as_ref().is_none_or(|i| i.exists);
                     let pinned = self.is_pinned(path);
+                    let mut child_clicked = false;
+                    let card = ui.scope_builder(
+                        egui::UiBuilder::new().sense(egui::Sense::click()),
+                        |ui| {
+                    let hovered = ui.response().hovered();
                     egui::Frame::new()
-                        .fill(ui.visuals().window_fill)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .fill(if hovered {
+                            ui.visuals().widgets.hovered.weak_bg_fill
+                        } else {
+                            ui.visuals().window_fill
+                        })
+                        .stroke(if hovered {
+                            egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.6))
+                        } else {
+                            ui.visuals().widgets.noninteractive.bg_stroke
+                        })
                         .corner_radius(8.0)
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            // Les boutons d'abord, à droite : le nom et le chemin prennent la
-                            // place qui reste et se coupent proprement au lieu de passer dessous.
+                            // Les boutons d'abord, à droite, chacun dans une colonne de largeur
+                            // fixe (alignés d'une carte à l'autre, une place vide s'il manque) :
+                            // le nom et le chemin prennent la place qui reste.
                             ui.allocate_ui_with_layout(
                                 Vec2::new(ui.available_width(), 38.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if !in_folder && ui.button("Retirer").clicked() {
+                                    let can = exists && !busy;
+                                    let mut slot = |ui: &mut egui::Ui, w: f32, show: bool, b: egui::Button| {
+                                        if show {
+                                            let r = ui.add_enabled_ui(can, |ui| ui.add_sized([w, 28.0], b)).inner;
+                                            child_clicked |= r.clicked();
+                                            r.clicked()
+                                        } else {
+                                            // Une place vide de la même largeur (espacement compris).
+                                            ui.add_space(w + ui.spacing().item_spacing.x);
+                                            false
+                                        }
+                                    };
+                                    if slot(ui, 70.0, !in_folder, egui::Button::new("Retirer")) {
                                         forget = Some(path.clone());
                                     }
-                                    if ui
-                                        .add_enabled(exists && !busy, egui::Button::new("PDF"))
-                                        .clicked()
-                                    {
+                                    if slot(ui, 46.0, true, egui::Button::new("PDF")) {
                                         *action = Some(Action::Pdf(vec![path.clone()]));
                                     }
-                                    if !is_dir
-                                        && ui
-                                            .add_enabled(exists && !busy, egui::Button::new("Déplacer…"))
-                                            .on_hover_text("Le mettre dans un autre dossier, avec tout son historique")
-                                            .clicked()
-                                    {
+                                    if slot(ui, 98.0, !is_dir, egui::Button::new("Déplacer…")) {
                                         moving = Some(path.clone());
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            exists && !busy,
-                                            egui::Button::new("Renommer…"),
-                                        )
-                                        .clicked()
-                                    {
+                                    if slot(ui, 108.0, true, egui::Button::new("Renommer…")) {
                                         let name = path
                                             .file_name()
                                             .map(|n| n.to_string_lossy().into_owned())
@@ -442,7 +454,7 @@ impl Home {
                                         RichText::new("Ouvrir").color(Color32::WHITE),
                                     )
                                     .fill(ORANGE);
-                                    if ui.add_enabled(exists && !busy, open).clicked() {
+                                    if slot(ui, 70.0, true, open) {
                                         if is_dir {
                                             open_dir = Some(path.clone());
                                         } else {
@@ -462,27 +474,26 @@ impl Home {
                                     } else {
                                         "Épingler en haut de la liste"
                                     };
-                                    if crate::icons::button(
+                                    let r = crate::icons::button(
                                         ui,
                                         crate::icons::Icon::Star(pinned),
                                         star,
                                         hover,
-                                    )
-                                    .clicked()
-                                    {
+                                    );
+                                    if r.clicked() {
+                                        child_clicked = true;
                                         pin = Some(path.clone());
                                     }
                                     ui.with_layout(
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             let mut on = self.checked.contains(path);
-                                            if ui
-                                                .add_enabled(
-                                                    exists,
-                                                    egui::Checkbox::without_text(&mut on),
-                                                )
-                                                .changed()
-                                            {
+                                            let r = ui.add_enabled(
+                                                exists,
+                                                egui::Checkbox::without_text(&mut on),
+                                            );
+                                            child_clicked |= r.clicked();
+                                            if r.changed() {
                                                 if on {
                                                     self.checked.insert(path.clone());
                                                 } else {
@@ -517,7 +528,8 @@ impl Home {
                                                     } else {
                                                         title.weak()
                                                     })
-                                                    .truncate(),
+                                                    .truncate()
+                                                    .selectable(false),
                                                 );
                                                 let mut sub = describe(info.as_ref(), now);
                                                 if !in_folder && let Some(p) = path.parent() {
@@ -527,7 +539,8 @@ impl Home {
                                                     egui::Label::new(
                                                         RichText::new(sub).small().weak(),
                                                     )
-                                                    .truncate(),
+                                                    .truncate()
+                                                    .selectable(false),
                                                 );
                                             });
                                         },
@@ -535,6 +548,17 @@ impl Home {
                                 },
                             );
                         });
+                        },
+                    );
+                    // Un clic n'importe où sur la carte ouvre le document (ou le dossier).
+                    let card = card.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if card.clicked() && !child_clicked && exists && !busy {
+                        if is_dir {
+                            open_dir = Some(path.clone());
+                        } else {
+                            *action = Some(Action::Open(path.clone(), self.folder.clone()));
+                        }
+                    }
                     ui.add_space(6.0);
                 }
             });
