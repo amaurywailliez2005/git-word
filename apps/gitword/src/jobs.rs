@@ -681,7 +681,11 @@ pub fn diff(
         };
         let (pa, sa) = gitword_diff::paragraphs_indexed(&xa);
         let (pb, sb) = gitword_diff::paragraphs_indexed(&xb);
-        let (rows, _) = gitword_diff::compare(&pa, &pb, 2);
+        let (mut rows, _) = gitword_diff::compare(&pa, &pb, 2);
+        for (title, rows_of_zone, _) in other_zones(&a, &b) {
+            rows.push(Row::Section(title.to_string()));
+            rows.extend(rows_of_zone);
+        }
         let (ca, cb) = gitword_diff::changed_paragraphs(&pa, &pb);
         let _ = tx.send(Msg::Diff(Ok(DiffResult {
             rel: rel.clone(),
@@ -787,6 +791,142 @@ pub struct PageKey {
     pub generation: u64,
 }
 
+/// Les paragraphes des en-têtes et pieds de page (chaque texte une seule fois : la première
+/// page et les pages paires répètent souvent le même).
+fn header_paras(docx: &[u8]) -> Vec<gitword_diff::Para> {
+    let parts = gitword_store::docx_parts(docx, |n| {
+        n.starts_with("word/header") || n.starts_with("word/footer")
+    });
+    let mut seen = std::collections::HashSet::new();
+    parts
+        .iter()
+        .flat_map(|(_, xml)| gitword_diff::paragraphs(xml))
+        .filter(|p| seen.insert(p.text.clone()))
+        .collect()
+}
+
+fn comment_paras(docx: &[u8]) -> Vec<gitword_diff::Para> {
+    gitword_store::docx_parts(docx, |n| n == "word/comments.xml")
+        .first()
+        .map(|(_, xml)| gitword_diff::comments(xml))
+        .unwrap_or_default()
+}
+
+/// Les autres parties du document qui ont changé : (titre, lignes de la comparaison, phrase
+/// pour le résumé).
+fn other_zones(a: &[u8], b: &[u8]) -> Vec<(&'static str, Vec<Row>, String)> {
+    let mut out = Vec::new();
+    type Reader = fn(&[u8]) -> Vec<gitword_diff::Para>;
+    let zones: [(&str, Reader); 2] = [
+        ("En-têtes et pieds de page", header_paras),
+        ("Commentaires", comment_paras),
+    ];
+    for (title, read) in zones {
+        let (pa, pb) = (read(a), read(b));
+        if pa == pb {
+            continue;
+        }
+        let (rows, sum) = gitword_diff::compare(&pa, &pb, 1);
+        let sentence = if title == "Commentaires" {
+            let n = |c: usize, one: &str, many: &str| match c {
+                0 => None,
+                1 => Some(format!("1 {one}")),
+                c => Some(format!("{c} {many}")),
+            };
+            [
+                n(sum.added, "commentaire ajouté", "commentaires ajoutés"),
+                n(sum.removed, "commentaire retiré", "commentaires retirés"),
+                n(sum.changed, "commentaire modifié", "commentaires modifiés"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ")
+        } else {
+            "en-tête ou pied de page modifié".to_string()
+        };
+        out.push((title, rows, sentence));
+    }
+    out
+}
+
+/// Le texte de chaque sauvegarde d'un document, pour chercher un mot dans toutes les versions.
+pub fn version_texts(
+    ctx: &egui::Context,
+    root: PathBuf,
+    rel: String,
+    versions: Vec<Version>,
+) -> Receiver<(String, std::collections::HashMap<u32, String>)> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut out = std::collections::HashMap::new();
+        if let Some(store) = Store::open(&root) {
+            let meta = store.meta();
+            // Une même partie (même empreinte) n'est lue qu'une fois.
+            let mut by_hash: std::collections::HashMap<String, String> = Default::default();
+            for v in &versions {
+                let Some(entry) = meta.entry_in(&rel, v) else {
+                    continue;
+                };
+                let Some(part) = entry.parts.iter().find(|p| p.name == "word/document.xml") else {
+                    continue;
+                };
+                if let Some(t) = by_hash.get(&part.hash) {
+                    out.insert(v.id, t.clone());
+                    continue;
+                }
+                let Ok(xml) = store.get(&part.hash) else {
+                    continue;
+                };
+                let text = gitword_diff::paragraphs(&xml)
+                    .iter()
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                by_hash.insert(part.hash.clone(), text.clone());
+                out.insert(v.id, text);
+            }
+        }
+        let _ = tx.send((rel, out));
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Exporte la version de droite en Word, avec les changements depuis celle de gauche en
+/// suivi des modifications.
+pub fn export_tracked(
+    ctx: &egui::Context,
+    root: PathBuf,
+    rel: String,
+    sides: (Side, Side),
+    versions: Vec<Version>,
+    dest: PathBuf,
+) -> Job {
+    spawn(
+        ctx,
+        false,
+        "Export avec suivi des modifications…",
+        move |tx| {
+            let result = (|| -> Result<String, String> {
+                let store = Store::open(&root);
+                let a = docx_bytes(store.as_ref(), &root, &rel, sides.0, &versions)?;
+                let b = docx_bytes(store.as_ref(), &root, &rel, sides.1, &versions)?;
+                if a.is_empty() || b.is_empty() {
+                    return Err("Ce document n'existe pas dans les deux versions comparées.".into());
+                }
+                let (xa, xb) = (xml_of(&a)?, xml_of(&b)?);
+                let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                let xml = gitword_diff::tracked_changes(&xa, &xb, "Git Word", &date)?;
+                let docx = gitword_render::replace_document_xml(&b, &xml)?;
+                write_file(&dest, &docx)
+            })();
+            let _ = tx.send(Msg::Exported(result));
+        },
+    )
+}
+
 /// Résume les changements depuis la dernière sauvegarde, document par document.
 pub fn summarize(
     ctx: &egui::Context,
@@ -819,6 +959,20 @@ pub fn summarize(
                         .and_then(|(e, s)| s.part(e, "word/document.xml").ok());
                     let now =
                         gitword_store::read_current_part(&root.join(rel), "word/document.xml").ok();
+                    let saved_docx = latest
+                        .as_ref()
+                        .and_then(|v| meta.entry_in(rel, v))
+                        .zip(store.as_ref())
+                        .and_then(|(e, s)| s.rebuild(e).ok());
+                    let now_docx = std::fs::read(root.join(rel)).ok();
+                    let extras: Vec<String> = match (&saved_docx, &now_docx) {
+                        (Some(a), Some(b)) => other_zones(a, b)
+                            .into_iter()
+                            .map(|(_, _, s)| s)
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
                     match (saved, now) {
                         (Some(a), Some(b)) => {
                             let (_, sum) = gitword_diff::compare(
@@ -828,7 +982,9 @@ pub fn summarize(
                             );
                             if !sum.is_empty() {
                                 parts.push(sum.sentence());
-                            } else if parts.is_empty() {
+                            }
+                            parts.extend(extras);
+                            if parts.is_empty() {
                                 parts.push("mise en forme modifiée".into());
                             }
                         }
@@ -852,6 +1008,8 @@ pub fn summarize(
 pub enum ExportKind {
     Word,
     Pdf,
+    /// Word, avec les changements en suivi des modifications.
+    Tracked,
 }
 
 /// Exporte un côté (document actuel ou sauvegarde) en Word ou en PDF vers `dest`.
@@ -872,7 +1030,7 @@ pub fn export(
                 return Err("Ce document n'existe pas dans cette version.".into());
             }
             let bytes = match kind {
-                ExportKind::Word => docx,
+                ExportKind::Word | ExportKind::Tracked => docx,
                 ExportKind::Pdf => gitword_render::to_pdf(&docx)?,
             };
             write_file(&dest, &bytes)

@@ -9,7 +9,7 @@ use crate::theme::{DiffColors, diff_colors};
 fn kind(row: &Row) -> Option<usize> {
     let image_only = |p: &Para| p.images > 0 && p.text.is_empty();
     match row {
-        Row::Same(_) | Row::Skipped(_) => None,
+        Row::Same(_) | Row::Skipped(_) | Row::Section(_) => None,
         Row::Removed(p) | Row::Added(p) => Some(if p.in_table {
             1
         } else if image_only(p) {
@@ -39,7 +39,7 @@ pub fn show(ui: &mut egui::Ui, rows: &[Row], hide: [bool; 3]) {
     let rows = if hide.iter().any(|h| *h) {
         filtered = rows
             .iter()
-            .filter(|r| kind(r).is_some_and(|k| !hide[k]))
+            .filter(|r| matches!(r, Row::Section(_)) || kind(r).is_some_and(|k| !hide[k]))
             .cloned()
             .collect();
         if filtered.is_empty() {
@@ -103,6 +103,10 @@ pub fn show(ui: &mut egui::Ui, rows: &[Row], hide: [bool; 3]) {
                             .italics();
                         cell(ui, col, egui::Label::new(t.clone()));
                         cell(ui, col, egui::Label::new(t));
+                    }
+                    Row::Section(title) => {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(title).strong().size(15.0));
                     }
                 });
             }

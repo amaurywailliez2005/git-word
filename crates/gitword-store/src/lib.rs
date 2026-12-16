@@ -805,6 +805,29 @@ fn same_content_cached(path: &Path, size: u64, mtime: i128, entry: &FileEntry) -
     v
 }
 
+/// Les parties d'un .docx (en mémoire) dont le nom passe `keep`, triées par nom.
+pub fn docx_parts(docx: &[u8], keep: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(docx)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let Ok(mut f) = zip.by_index(i) else { continue };
+        let Ok(name) = f.name().map(|n| n.to_string()) else {
+            continue;
+        };
+        if !keep(&name) {
+            continue;
+        }
+        let mut data = Vec::new();
+        if f.read_to_end(&mut data).is_ok() {
+            out.push((name, data));
+        }
+    }
+    out.sort_by_key(|(n, _)| gitword_core::natural_key(n));
+    out
+}
+
 pub fn read_current_part(path: &Path, name: &str) -> Result<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
     let mut f = zip.by_name(name)?;

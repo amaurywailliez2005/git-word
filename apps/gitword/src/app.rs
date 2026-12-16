@@ -1,5 +1,6 @@
 //! La fenêtre principale : documents et historique à gauche, comparaison à droite.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,11 @@ const REFRESH_EVERY: Duration = Duration::from_secs(60);
 const SETTLE: Duration = Duration::from_millis(800);
 /// Écart minimal entre deux analyses déclenchées par Word.
 const MIN_BETWEEN: Duration = Duration::from_secs(4);
+
+/// Rappel d'enregistrer une version : à partir de tant de paragraphes changés…
+const NUDGE_PARAGRAPHS: usize = 15;
+/// … ou quand la dernière version a tant de jours et que le document a bougé.
+const NUDGE_DAYS: i64 = 7;
 
 const SAVE_KEY: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
@@ -98,6 +104,12 @@ pub struct App {
     restore_dialog: Option<RestoreDialog>,
     rename_dialog: Option<RenameDialog>,
     history_query: String,
+    /// Texte de chaque version du document choisi (document, nombre de versions, textes).
+    texts: Option<(String, usize, HashMap<u32, String>)>,
+    texts_req: Option<(String, usize)>,
+    texts_rx: Option<std::sync::mpsc::Receiver<(String, HashMap<u32, String>)>>,
+    /// Résultat de la recherche dans le texte : (recherche, document, extrait par version).
+    search_hits: Option<(String, String, HashMap<u32, String>)>,
     /// Filtres de la comparaison du texte : cacher texte, tableaux, images.
     hide: [bool; 3],
     /// Document à mettre à la corbeille (confirmation).
@@ -497,17 +509,19 @@ impl App {
             Side::Saved(id) => self.versions().iter().find(|v| v.id == id).cloned(),
             Side::Now => None,
         };
-        let ext = if kind == jobs::ExportKind::Word {
-            "docx"
-        } else {
+        let ext = if kind == jobs::ExportKind::Pdf {
             "pdf"
+        } else {
+            "docx"
         };
-        let name = jobs::export_name(
-            rel,
-            version.as_ref(),
-            if review { "_Relecture" } else { "" },
-            ext,
-        );
+        let suffix = if review {
+            "_Relecture"
+        } else if kind == jobs::ExportKind::Tracked {
+            "_Suivi-des-modifications"
+        } else {
+            ""
+        };
+        let name = jobs::export_name(rel, version.as_ref(), suffix, ext);
         let start_dir = folder
             .join(rel)
             .parent()
@@ -526,6 +540,17 @@ impl App {
                 Some(laid) => jobs::export_review(ctx, laid, dest),
                 None => return,
             }
+        } else if kind == jobs::ExportKind::Tracked {
+            let (l, r) = self.default_sides(rel);
+            let sides = (self.left.unwrap_or(l), self.right.unwrap_or(r));
+            jobs::export_tracked(
+                ctx,
+                folder.to_path_buf(),
+                rel.to_string(),
+                sides,
+                self.versions().to_vec(),
+                dest,
+            )
         } else {
             jobs::export(
                 ctx,
@@ -537,6 +562,95 @@ impl App {
                 dest,
             )
         });
+    }
+
+    /// Rappel doux d'enregistrer une version : beaucoup de paragraphes changés depuis la
+    /// dernière, ou dernière version ancienne alors que le document a bougé.
+    fn save_nudge(&self) -> Option<String> {
+        let state = self.state.as_ref()?;
+        if !state.tracked || self.shown_changes() == 0 {
+            return None;
+        }
+        let latest = state.versions.first()?;
+        let changed = self
+            .diff
+            .as_ref()
+            .filter(|d| {
+                Some(&d.rel) == self.selected.as_ref()
+                    && d.left == Side::Saved(latest.id)
+                    && d.right == Side::Now
+            })
+            .map_or(0, |d| {
+                d.rows
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r,
+                            gitword_diff::Row::Added(_)
+                                | gitword_diff::Row::Removed(_)
+                                | gitword_diff::Row::Changed { .. }
+                        )
+                    })
+                    .count()
+            });
+        let days = (chrono::Utc::now().timestamp() - latest.created) / 86_400;
+        if changed >= NUDGE_PARAGRAPHS {
+            Some(format!(
+                "Beaucoup de changements depuis la dernière version ({changed} paragraphes). \
+                 Pense à en enregistrer une."
+            ))
+        } else if days >= NUDGE_DAYS {
+            Some(format!(
+                "Ta dernière version date de {days} jours. Pense à en enregistrer une."
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Recherche de `q` dans le texte de chaque version du document choisi. Le texte des
+    /// versions est lu une fois, hors de la fenêtre. Vrai tant que cette lecture est en cours.
+    fn refresh_text_search(&mut self, ctx: &egui::Context, q: &str) -> bool {
+        if let Some(rx) = &self.texts_rx
+            && let Ok((rel, map)) = rx.try_recv()
+        {
+            let n = self.texts_req.take().map_or(0, |r| r.1);
+            self.texts = Some((rel, n, map));
+            self.texts_rx = None;
+            self.search_hits = None;
+        }
+        let (Some(rel), Some(folder)) = (self.selected.clone(), self.folder.clone()) else {
+            return false;
+        };
+        if q.chars().count() < 2 {
+            return false;
+        }
+        let n = self.versions().len();
+        let ready = self.texts.as_ref().is_some_and(|t| t.0 == rel && t.1 == n);
+        if !ready {
+            if self.texts_req.as_ref() != Some(&(rel.clone(), n)) {
+                self.texts_req = Some((rel.clone(), n));
+                self.texts_rx = Some(jobs::version_texts(
+                    ctx,
+                    folder,
+                    rel,
+                    self.versions().to_vec(),
+                ));
+            }
+            return true;
+        }
+        let fresh = self
+            .search_hits
+            .as_ref()
+            .is_some_and(|h| h.0 == q && h.1 == rel);
+        if !fresh && let Some((_, _, texts)) = &self.texts {
+            let hits = texts
+                .iter()
+                .filter_map(|(id, t)| snippet(t, q).map(|s| (*id, s)))
+                .collect();
+            self.search_hits = Some((q.to_string(), rel, hits));
+        }
+        false
     }
 
     /// « Enregistrer une version » (bouton ou Ctrl+S) : commence le suivi, ou enregistre une
@@ -632,6 +746,35 @@ impl App {
                 .unwrap_or_else(|| format!("Sauvegarde {id}")),
         }
     }
+}
+
+/// Un extrait du texte autour de la première occurrence de `q` (déjà en minuscules).
+fn snippet(text: &str, q: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let at = lower.find(q)?;
+    // Les minuscules gardent presque toujours la longueur ; sinon on montre l'extrait en minuscules.
+    let src = if lower.len() == text.len() && text.is_char_boundary(at) {
+        text
+    } else {
+        lower.as_str()
+    };
+    let chars: Vec<(usize, char)> = src.char_indices().collect();
+    let pos = chars.iter().position(|(i, _)| *i >= at).unwrap_or(0);
+    let qlen = q.chars().count();
+    let from = pos.saturating_sub(40);
+    let to = (pos + qlen + 60).min(chars.len());
+    let mut out: String = chars[from..to]
+        .iter()
+        .map(|(_, c)| if *c == '\n' { ' ' } else { *c })
+        .collect();
+    out = out.trim().to_string();
+    if from > 0 {
+        out.insert(0, '…');
+    }
+    if to < chars.len() {
+        out.push('…');
+    }
+    Some(out)
 }
 
 fn stamp(path: &std::path::Path) -> Option<(u64, i128)> {
@@ -1422,6 +1565,11 @@ impl App {
                         }
                     });
                 });
+                if let Some(nudge) = self.save_nudge() {
+                    ui.add(
+                        egui::Label::new(RichText::new(nudge).small().color(ORANGE_DARK)).wrap(),
+                    );
+                }
                 ui.add_space(8.0);
 
                 // Nom facultatif, puis le gros bouton.
@@ -1494,15 +1642,33 @@ impl App {
             ui.add_space(6.0);
         }
         ui.label(RichText::new("Historique").weak());
-        if self.versions().len() > 8 {
+        if self.versions().len() > 1 {
             ui.add(
                 egui::TextEdit::singleline(&mut self.history_query)
-                    .hint_text("Rechercher une version")
+                    .hint_text("Rechercher (nom, date ou texte)")
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .on_hover_text("Cherche aussi dans le texte de chaque version du document choisi.");
         }
         let q = self.history_query.trim().to_lowercase();
         let selected = self.selected.clone();
+        let searching = self.refresh_text_search(ctx, &q);
+        let hits: HashMap<u32, String> = self
+            .search_hits
+            .as_ref()
+            .filter(|h| h.0 == q && Some(&h.1) == selected.as_ref())
+            .map(|h| h.2.clone())
+            .unwrap_or_default();
+        if searching {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Recherche dans le texte des versions…")
+                        .small()
+                        .weak(),
+                );
+            });
+        }
         let busy = self.busy();
         let modified_now = selected
             .as_ref()
@@ -1533,7 +1699,7 @@ impl App {
                             date(v.created)
                         )
                         .to_lowercase();
-                        if !hay.contains(&q) {
+                        if !hay.contains(&q) && !hits.contains_key(&v.id) {
                             continue;
                         }
                     }
@@ -1605,6 +1771,16 @@ impl App {
                                 ui.add(
                                     egui::Label::new(RichText::new(&v.comment).small().italics())
                                         .truncate(),
+                                );
+                            }
+                            if let Some(found) = hits.get(&v.id) {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("« {found} »"))
+                                            .small()
+                                            .color(ORANGE_DARK),
+                                    )
+                                    .wrap(),
                                 );
                             }
                             ui.add_space(6.0);
@@ -1762,6 +1938,17 @@ impl App {
                         }
                         if ui.button("En PDF").clicked() {
                             export_request = Some((jobs::ExportKind::Pdf, side, false));
+                        }
+                        if ui
+                            .button("En Word avec suivi des modifications")
+                            .on_hover_text(
+                                "La version de droite, avec les changements depuis celle de \
+                                 gauche en suivi des modifications : à accepter ou refuser \
+                                 dans Word.",
+                            )
+                            .clicked()
+                        {
+                            export_request = Some((jobs::ExportKind::Tracked, side, false));
                         }
                         let r = ui
                             .add_enabled(
