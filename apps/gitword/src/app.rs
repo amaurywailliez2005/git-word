@@ -21,6 +21,20 @@ const SETTLE: Duration = Duration::from_millis(800);
 /// Écart minimal entre deux analyses déclenchées par Word.
 const MIN_BETWEEN: Duration = Duration::from_secs(4);
 
+const SAVE_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+const OPEN_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+pub const NEXT_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::ALT, egui::Key::ArrowDown);
+pub const PREV_KEY: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::ALT, egui::Key::ArrowUp);
+
+/// Un raccourci écrit comme sur ce système (« Ctrl+S », « ⌘S »).
+pub fn shortcut_text(ctx: &egui::Context, k: &egui::KeyboardShortcut) -> String {
+    ctx.format_shortcut(k)
+}
+
 struct TagDialog {
     text: String,
 }
@@ -88,6 +102,8 @@ pub struct App {
     hide: [bool; 3],
     /// Document à mettre à la corbeille (confirmation).
     trash_dialog: Option<String>,
+    /// Historique exporté à importer à la place de celui du dossier (confirmation).
+    import_dialog: Option<PathBuf>,
     notice: Option<(String, bool)>,
     /// L'écran d'accueil (les dossiers suivis) est affiché.
     show_home: bool,
@@ -523,6 +539,88 @@ impl App {
         });
     }
 
+    /// « Enregistrer une version » (bouton ou Ctrl+S) : commence le suivi, ou enregistre une
+    /// version dont le commentaire résume les changements.
+    fn start_save(&mut self, ctx: &egui::Context) {
+        let (Some(state), Some(f)) = (&self.state, self.folder.clone()) else {
+            return;
+        };
+        if self.busy() || (state.tracked && self.shown_changes() == 0) {
+            return;
+        }
+        if !state.tracked {
+            self.job = Some(jobs::save(
+                ctx,
+                f,
+                "Première version".to_string(),
+                String::new(),
+                None,
+                self.only.clone(),
+            ));
+            return;
+        }
+        let name = if self.save_name.trim().is_empty() {
+            default_save_name()
+        } else {
+            self.save_name.trim().to_string()
+        };
+        // D'abord le résumé des changements, qui devient le commentaire.
+        let job = jobs::summarize(
+            ctx,
+            f,
+            state.status.clone(),
+            state.meta.clone(),
+            state.versions.first().cloned(),
+        );
+        self.save_after_summary = Some(name);
+        self.job = Some(job);
+    }
+
+    /// Raccourcis clavier : Ctrl+S enregistre une version, Alt+↓ / Alt+↑ passent d'un
+    /// changement à l'autre, Ctrl+O ouvre un document, Échap ferme la fenêtre ouverte.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let dialog_open = self.tag_dialog.is_some()
+            || self.restore_dialog.is_some()
+            || self.rename_dialog.is_some()
+            || self.trash_dialog.is_some()
+            || self.import_dialog.is_some()
+            || self.close_dialog
+            || self.update_dialog;
+        if dialog_open {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.tag_dialog = None;
+                self.restore_dialog = None;
+                self.rename_dialog = None;
+                self.trash_dialog = None;
+                self.import_dialog = None;
+                self.close_dialog = false;
+                self.quit_after_save = false;
+                self.update_dialog = false;
+            }
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&OPEN_KEY))
+            && !self.busy()
+            && let Some(path) = pick_word()
+        {
+            self.open_document(ctx, path, None);
+        }
+        if self.show_home || self.folder.is_none() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&SAVE_KEY)) {
+            self.start_save(ctx);
+        }
+        if !self.text_mode {
+            if ctx.input_mut(|i| i.consume_shortcut(&NEXT_KEY)) {
+                self.pages.next_change();
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&PREV_KEY)) {
+                self.pages.prev_change();
+            }
+        }
+    }
+
     fn version_label(&self, side: Side) -> String {
         match side {
             Side::Now => "Maintenant (dans le dossier)".to_string(),
@@ -767,6 +865,7 @@ impl App {
         {
             self.open_document(&ctx, p, None);
         }
+        self.shortcuts(&ctx);
         if let Some(rx) = &self.update_rx
             && let Ok(r) = rx.try_recv()
         {
@@ -1154,7 +1253,65 @@ impl App {
                                 });
                             }
                         }
+                        if self.folder.is_some() && !self.show_home && !self.busy() {
+                            ui.separator();
+                            if tracked
+                                && ui
+                                    .button("Copier l'historique dans un fichier…")
+                                    .on_hover_text(
+                                        "Un seul fichier .zip avec toutes les versions, à garder \
+                                         ailleurs (clé USB, autre disque) au cas où.",
+                                    )
+                                    .clicked()
+                            {
+                                pick = 2;
+                            }
+                            if ui
+                                .button("Reprendre un historique copié…")
+                                .on_hover_text(
+                                    "Remet les versions d'un fichier .zip créé avec « Copier \
+                                     l'historique ».",
+                                )
+                                .clicked()
+                            {
+                                pick = 3;
+                            }
+                        }
                     });
+                    if pick == 2
+                        && let Some(f) = self.folder.clone()
+                    {
+                        let doc = self.only.clone().unwrap_or_else(|| {
+                            f.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        });
+                        let stem = doc.rsplit_once('.').map_or(doc.as_str(), |(s, _)| s);
+                        if let Some(dest) = rfd::FileDialog::new()
+                            .set_title("Où copier l'historique ?")
+                            .add_filter("Historique Git Word", &["zip"])
+                            .set_file_name(format!(
+                                "{stem} - historique {}.zip",
+                                chrono::Local::now().format("%Y-%m-%d")
+                            ))
+                            .save_file()
+                        {
+                            self.job = Some(jobs::export_history(ctx, f, dest));
+                        }
+                    }
+                    if pick == 3
+                        && self.folder.is_some()
+                        && let Some(src) = rfd::FileDialog::new()
+                            .set_title("Choisis un historique copié (.zip)")
+                            .add_filter("Historique Git Word", &["zip"])
+                            .pick_file()
+                    {
+                        if self.state.as_ref().is_some_and(|s| s.tracked) {
+                            self.import_dialog = Some(src);
+                        } else if let Some(f) = self.folder.clone() {
+                            self.job = Some(jobs::import_history(ctx, f, src));
+                        }
+                    }
                     if pick == 1
                         && let Some(path) = pick_word()
                     {
@@ -1290,34 +1447,11 @@ impl App {
                         .fill(ORANGE)
                         .corner_radius(8.0)
                         .min_size(Vec2::new(ui.available_width(), 40.0));
-                if (ui.add_enabled(enabled, button).clicked() || (enter && enabled))
-                    && let Some(f) = self.folder.clone()
-                {
-                    if !tracked {
-                        self.job = Some(jobs::save(
-                            ctx,
-                            f,
-                            "Première version".to_string(),
-                            String::new(),
-                            None,
-                            self.only.clone(),
-                        ));
-                    } else {
-                        let name = if self.save_name.trim().is_empty() {
-                            default_save_name()
-                        } else {
-                            self.save_name.trim().to_string()
-                        };
-                        // D'abord le résumé des changements, qui devient le commentaire.
-                        self.save_after_summary = Some(name);
-                        self.job = Some(jobs::summarize(
-                            ctx,
-                            f,
-                            state.status.clone(),
-                            state.meta.clone(),
-                            state.versions.first().cloned(),
-                        ));
-                    }
+                let r = ui
+                    .add_enabled(enabled, button)
+                    .on_hover_text(format!("Raccourci : {}", shortcut_text(ctx, &SAVE_KEY)));
+                if r.clicked() || (enter && enabled) {
+                    self.start_save(ctx);
                 }
                 ui.add_space(12.0);
 
@@ -2092,8 +2226,53 @@ impl App {
             }
         }
 
+        if let Some(d) = &self.import_dialog {
+            let mut close = false;
+            let mut go = false;
+            egui::Window::new("Reprendre cet historique ?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Les versions de « {} » remplaceront l'historique actuel de ce dossier.",
+                        d.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ));
+                    ui.label(
+                        "Rien n'est effacé : l'historique actuel est mis de côté dans un dossier \
+                         caché « .gitword-avant-import-… ».",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Annuler").clicked() {
+                            close = true;
+                        }
+                        if ui
+                            .button(RichText::new("Reprendre cet historique").strong())
+                            .clicked()
+                        {
+                            go = true;
+                        }
+                    });
+                });
+            if go && let Some(f) = self.folder.clone() {
+                self.job = Some(jobs::import_history(ctx, f, d.clone()));
+                close = true;
+            }
+            if close {
+                self.import_dialog = None;
+            }
+        }
+
         if let Some(d) = &self.restore_dialog {
             let modified = self.status_of(&d.rel) != Status::Unchanged;
+            let open_in_word = self.state.as_ref().is_some_and(|s| {
+                s.scan
+                    .files
+                    .iter()
+                    .any(|f| f.relative == d.rel && f.open_in_word)
+            });
             let mut close = false;
             let mut go = false;
             egui::Window::new("Revenir à cette version ?")
@@ -2107,11 +2286,28 @@ impl App {
                     } else {
                         "Rien n'est perdu : l'état actuel est déjà sauvegardé, tu pourras y revenir."
                     });
+                    if open_in_word {
+                        ui.label(
+                            RichText::new(
+                                "Le document est ouvert dans Word : ferme-le d'abord, sinon Word \
+                                 écraserait la version remise.",
+                            )
+                            .color(ORANGE_DARK),
+                        );
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Annuler").clicked() {
                             close = true;
                         }
-                        if ui.button(RichText::new("Revenir à cette version").strong()).clicked() {
+                        if ui
+                            .add_enabled(
+                                !open_in_word,
+                                egui::Button::new(
+                                    RichText::new("Revenir à cette version").strong(),
+                                ),
+                            )
+                            .clicked()
+                        {
                             go = true;
                         }
                     });

@@ -30,6 +30,10 @@ pub enum Error {
     Zip(String),
     Json(serde_json::Error),
     NotFound(String),
+    /// Le document est ouvert dans Word : l'écrire maintenant ferait perdre des changements.
+    OpenInWord(String),
+    /// Le fichier choisi n'est pas un historique Git Word complet.
+    BadArchive(String),
 }
 
 impl std::fmt::Display for Error {
@@ -39,6 +43,11 @@ impl std::fmt::Display for Error {
             Error::Zip(e) => write!(f, "fichier Word illisible : {e}"),
             Error::Json(e) => write!(f, "historique illisible : {e}"),
             Error::NotFound(what) => write!(f, "introuvable : {what}"),
+            Error::OpenInWord(doc) => write!(
+                f,
+                "« {doc} » est ouvert dans Word. Ferme-le dans Word, puis recommence."
+            ),
+            Error::BadArchive(why) => write!(f, "historique Git Word invalide : {why}"),
         }
     }
 }
@@ -224,8 +233,10 @@ impl Store {
 
     /// État de chaque document du dossier par rapport à `base` (la dernière sauvegarde).
     ///
-    /// Un document dont la taille et la date n'ont pas bougé est inchangé sans être relu.
-    /// Sinon on compare son empreinte : un Ctrl+S sans modification reste « inchangé ».
+    /// On compare toujours le contenu (empreinte), jamais seulement la taille et la date :
+    /// une copie ou une synchronisation peut garder la date d'un fichier modifié. Le
+    /// résultat est retenu tant que le fichier ne bouge pas, pour ne pas le relire à chaque
+    /// passage. Un Ctrl+S sans modification reste « inchangé ».
     pub fn status(
         &self,
         base: Option<&Version>,
@@ -237,7 +248,6 @@ impl Store {
             seen.insert(rel.as_str());
             let st = match base.and_then(|b| b.files.get(rel)) {
                 None => Status::Added,
-                Some(e) if e.size == *size && e.mtime == *mtime => Status::Unchanged,
                 Some(e) => {
                     if same_content_cached(&self.root.join(rel), *size, *mtime, e) {
                         Status::Unchanged
@@ -276,11 +286,19 @@ impl Store {
                 Err(_) => continue, // supprimé entre-temps
             };
             let mtime = mtime_of(&meta);
+            // Même contenu que dans la dernière sauvegarde (vérifié par empreinte, pas par
+            // la date) : on la reprend telle quelle.
             if let Some(prev) = base.as_ref().and_then(|b| b.files.get(rel))
-                && prev.size == meta.len()
-                && prev.mtime == mtime
+                && same_content(&path, prev)
             {
-                entries.insert(rel.clone(), prev.clone());
+                entries.insert(
+                    rel.clone(),
+                    FileEntry {
+                        size: meta.len(),
+                        mtime,
+                        ..prev.clone()
+                    },
+                );
                 continue;
             }
             entries.insert(rel.clone(), self.ingest(&path, meta.len(), mtime)?);
@@ -428,9 +446,15 @@ impl Store {
     }
 
     /// Remet un document comme dans une sauvegarde. L'état actuel doit avoir été sauvegardé avant.
+    ///
+    /// Refusé si le document est ouvert dans Word : Word l'écraserait au prochain
+    /// enregistrement, et la version remise serait perdue sans prévenir.
     pub fn restore(&self, entry: &FileEntry, rel: &str) -> Result<()> {
-        let bytes = self.rebuild(entry)?;
         let path = self.root.join(rel);
+        if gitword_core::is_open_in_word(&path) {
+            return Err(Error::OpenInWord(rel.to_string()));
+        }
+        let bytes = self.rebuild(entry)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -564,6 +588,159 @@ impl Store {
             .map(|p| p.hash.clone())
             .collect()
     }
+}
+
+/// Met tout l'historique `.gitword` du dossier `root` dans un seul fichier .zip, à garder
+/// ailleurs (clé USB, autre disque) au cas où le dossier caché serait perdu. Renvoie le
+/// nombre de sauvegardes exportées.
+pub fn export_archive(root: &Path, dest: &Path) -> Result<usize> {
+    let store = Store::open(root).ok_or_else(|| Error::NotFound("historique".into()))?;
+    let count = store.versions()?.len();
+    let mut files = Vec::new();
+    collect_files(&store.dir, &store.dir, &mut files)?;
+    let tmp = dest.with_extension("gitword-tmp");
+    {
+        let mut zip = zip::ZipWriter::new(fs::File::create(&tmp)?);
+        for (rel, path) in &files {
+            // Les parties rangées sont déjà compressées : on les range telles quelles.
+            let method = if rel.starts_with("objects/") {
+                zip::CompressionMethod::Stored
+            } else {
+                zip::CompressionMethod::Deflated
+            };
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(method)
+                .large_file(true);
+            zip.start_file(format!("{ARCHIVE_DIR}/{rel}"), opts)?;
+            std::io::copy(&mut fs::File::open(path)?, &mut zip)?;
+        }
+        zip.finish()?;
+    }
+    fs::rename(&tmp, dest).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(count)
+}
+
+/// Dossier racine des fichiers dans une archive d'historique.
+const ARCHIVE_DIR: &str = "gitword";
+
+/// Les fichiers de `dir` (récursivement), avec leur chemin relatif à `base` en `/`.
+/// Les fichiers temporaires d'une écriture en cours sont laissés de côté.
+fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let path = e.path();
+        if e.file_type()?.is_dir() {
+            collect_files(base, &path, out)?;
+            continue;
+        }
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+        if ext == "tmp" || ext.starts_with("tmp") && ext[3..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(base)
+            .map_err(|_| Error::NotFound(path.display().to_string()))?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        out.push((rel, path));
+    }
+    Ok(())
+}
+
+/// Remet dans le dossier `root` un historique exporté par [`export_archive`].
+///
+/// L'archive est d'abord entièrement vérifiée (chaque sauvegarde lisible, chaque partie
+/// présente). Un historique déjà présent n'est jamais effacé : il est renommé
+/// `.gitword-avant-import-…` et son nom est renvoyé avec le nombre de sauvegardes importées.
+pub fn import_archive(root: &Path, src: &Path) -> Result<(usize, Option<PathBuf>)> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(src)?)
+        .map_err(|_| Error::BadArchive("ce n'est pas un fichier .zip".into()))?;
+    let staging = root.join(format!("{STORE_DIR}-import-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    let result = (|| -> Result<usize> {
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i)?;
+            if f.is_dir() {
+                continue;
+            }
+            // `enclosed_name` refuse les chemins qui sortiraient du dossier (« ../ »).
+            let Some(rel) = f
+                .enclosed_name()
+                .and_then(|p| p.strip_prefix(ARCHIVE_DIR).ok().map(Path::to_path_buf))
+            else {
+                return Err(Error::BadArchive(format!(
+                    "fichier inattendu « {} »",
+                    f.name()?
+                )));
+            };
+            let out = staging.join(rel);
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            std::io::copy(&mut f, &mut fs::File::create(&out)?)?;
+        }
+        let store = Store {
+            root: root.to_path_buf(),
+            dir: staging.clone(),
+        };
+        if !staging.join("versions").is_dir() {
+            return Err(Error::BadArchive("aucune sauvegarde".into()));
+        }
+        let versions = store
+            .versions()
+            .map_err(|e| Error::BadArchive(e.to_string()))?;
+        if versions.is_empty() {
+            return Err(Error::BadArchive("aucune sauvegarde".into()));
+        }
+        for v in &versions {
+            for p in v.files.values().flat_map(|e| &e.parts) {
+                if !store.object_path(&p.hash).is_file() {
+                    return Err(Error::BadArchive(format!(
+                        "il manque une partie de la sauvegarde « {} »",
+                        v.name
+                    )));
+                }
+            }
+        }
+        Ok(versions.len())
+    })();
+    let count = match result {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    let dir = root.join(STORE_DIR);
+    let mut kept = None;
+    if dir.exists() {
+        let mut aside = root.join(format!("{STORE_DIR}-avant-import-{}", now_secs()));
+        let mut k = 2;
+        while aside.exists() {
+            aside = root.join(format!("{STORE_DIR}-avant-import-{}-{k}", now_secs()));
+            k += 1;
+        }
+        if let Err(e) = fs::rename(&dir, &aside) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
+        hide(&aside);
+        kept = Some(aside);
+    }
+    if let Err(e) = fs::rename(&staging, &dir) {
+        // On remet l'ancien historique à sa place.
+        if let Some(a) = &kept {
+            let _ = fs::rename(a, &dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+    hide(&dir);
+    Ok((count, kept))
 }
 
 /// Une partie du document en cours (dans le dossier, pas dans l'historique).
@@ -803,6 +980,110 @@ mod tests {
             .flatten()
             .map(|d| fs::read_dir(d.path()).unwrap().count())
             .sum()
+    }
+
+    #[test]
+    fn meme_date_et_taille_mais_contenu_change() {
+        let root = tmpdir("memedate");
+        fs::write(root.join("A.docx"), docx("AAAA", b"img")).unwrap();
+        let store = Store::init(&root).unwrap();
+        let v1 = store
+            .save("1", "", &["A.docx".into()], &mut |_, _| {})
+            .unwrap();
+        // Même taille, et on remet la date d'origine, comme une copie ou une synchro.
+        let before = fs::metadata(root.join("A.docx"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::write(root.join("A.docx"), docx("BBBB", b"img")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(root.join("A.docx"))
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        let l = listing(&root);
+        assert_eq!(l[0].1, v1.files["A.docx"].size);
+        assert_eq!(l[0].2, v1.files["A.docx"].mtime);
+        assert_eq!(store.status(Some(&v1), &l)["A.docx"], Status::Modified);
+        let v2 = store
+            .save("2", "", &["A.docx".into()], &mut |_, _| {})
+            .unwrap();
+        assert_ne!(v2.files["A.docx"].hash, v1.files["A.docx"].hash);
+        let back = store
+            .part(&v2.files["A.docx"], "word/document.xml")
+            .unwrap();
+        assert!(String::from_utf8(back).unwrap().contains("BBBB"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn retour_refuse_si_ouvert_dans_word() {
+        let root = tmpdir("ouvert");
+        fs::write(root.join("Rapport.docx"), docx("un", b"img")).unwrap();
+        let store = Store::init(&root).unwrap();
+        let v1 = store
+            .save("1", "", &["Rapport.docx".into()], &mut |_, _| {})
+            .unwrap();
+        fs::write(root.join("Rapport.docx"), docx("deux", b"img")).unwrap();
+        fs::write(root.join("~$pport.docx"), b"verrou").unwrap();
+        let err = store
+            .restore(&v1.files["Rapport.docx"], "Rapport.docx")
+            .unwrap_err();
+        assert!(matches!(err, Error::OpenInWord(_)));
+        let now = read_current_part(&root.join("Rapport.docx"), "word/document.xml").unwrap();
+        assert!(String::from_utf8(now).unwrap().contains("deux"));
+        fs::remove_file(root.join("~$pport.docx")).unwrap();
+        store
+            .restore(&v1.files["Rapport.docx"], "Rapport.docx")
+            .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn exporter_et_importer_l_historique() {
+        let a = tmpdir("export-a");
+        let b = tmpdir("export-b");
+        fs::write(a.join("doc.docx"), docx("un", b"img")).unwrap();
+        let store = Store::init(&a).unwrap();
+        store
+            .save("v1", "", &["doc.docx".into()], &mut |_, _| {})
+            .unwrap();
+        fs::write(a.join("doc.docx"), docx("deux", b"img")).unwrap();
+        store
+            .save("v2", "", &["doc.docx".into()], &mut |_, _| {})
+            .unwrap();
+        let archive = b.join("historique.zip");
+        assert_eq!(export_archive(&a, &archive).unwrap(), 2);
+
+        // Dans un dossier qui a déjà un autre historique : il est mis de côté, pas effacé.
+        fs::write(b.join("autre.docx"), docx("autre", b"x")).unwrap();
+        Store::init(&b)
+            .unwrap()
+            .save("autre", "", &["autre.docx".into()], &mut |_, _| {})
+            .unwrap();
+        let (n, kept) = import_archive(&b, &archive).unwrap();
+        assert_eq!(n, 2);
+        let kept = kept.unwrap();
+        assert_eq!(Store::open(&b).unwrap().versions().unwrap().len(), 2);
+        assert!(kept.join("versions").join("000001.json").is_file());
+        let vs = Store::open(&b).unwrap().versions().unwrap();
+        let back = Store::open(&b)
+            .unwrap()
+            .part(&vs[1].files["doc.docx"], "word/document.xml")
+            .unwrap();
+        assert!(String::from_utf8(back).unwrap().contains(">un<"));
+
+        // Un zip qui n'est pas un historique est refusé sans rien toucher.
+        let bad = b.join("pas-un-historique.zip");
+        fs::write(&bad, docx("x", b"y")).unwrap();
+        assert!(matches!(
+            import_archive(&b, &bad),
+            Err(Error::BadArchive(_))
+        ));
+        assert_eq!(Store::open(&b).unwrap().versions().unwrap().len(), 2);
+        fs::remove_dir_all(&a).unwrap();
+        fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]

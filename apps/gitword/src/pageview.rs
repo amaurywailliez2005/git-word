@@ -126,6 +126,10 @@ impl PageView {
         }
         if ui
             .add_enabled(self.change + 1 < n, egui::Button::new("▶").frame(false))
+            .on_hover_text(format!(
+                "Modification suivante ({})",
+                crate::app::shortcut_text(ui.ctx(), &crate::app::NEXT_KEY)
+            ))
             .clicked()
         {
             self.go_to_change(self.change + 1);
@@ -133,11 +137,29 @@ impl PageView {
         ui.label(RichText::new(format!("{} / {}", self.change + 1, n)).strong());
         if ui
             .add_enabled(self.change > 0, egui::Button::new("◀").frame(false))
+            .on_hover_text(format!(
+                "Modification précédente ({})",
+                crate::app::shortcut_text(ui.ctx(), &crate::app::PREV_KEY)
+            ))
             .clicked()
         {
             self.go_to_change(self.change - 1);
         }
         ui.label(RichText::new("Modifs").weak());
+    }
+
+    /// Changement suivant (raccourci clavier).
+    pub fn next_change(&mut self) {
+        if self.change + 1 < self.count {
+            self.go_to_change(self.change + 1);
+        }
+    }
+
+    /// Changement précédent (raccourci clavier).
+    pub fn prev_change(&mut self) {
+        if self.change > 0 && self.count > 0 {
+            self.go_to_change(self.change - 1);
+        }
     }
 
     pub fn has_images(&self) -> bool {

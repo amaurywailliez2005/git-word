@@ -1025,6 +1025,32 @@ pub fn trash(ctx: &egui::Context, root: PathBuf, rel: String, modified: bool) ->
     })
 }
 
+/// Copie tout l'historique du dossier dans un seul fichier .zip.
+pub fn export_history(ctx: &egui::Context, root: PathBuf, dest: PathBuf) -> Job {
+    spawn(ctx, false, "Copie de l'historique…", move |tx| {
+        let result = gitword_store::export_archive(&root, &dest)
+            .map(|n| format!("Historique copié ({n} version(s)) dans {}", dest.display()))
+            .map_err(|e| e.to_string());
+        let _ = tx.send(Msg::Exported(result));
+    })
+}
+
+/// Remet un historique copié avec [`export_history`] dans le dossier.
+pub fn import_history(ctx: &egui::Context, root: PathBuf, src: PathBuf) -> Job {
+    spawn(ctx, false, "Reprise de l'historique…", move |tx| {
+        let result = gitword_store::import_archive(&root, &src)
+            .map(|(n, kept)| match kept {
+                Some(k) => format!(
+                    "{n} version(s) reprises. L'ancien historique est gardé dans {}",
+                    k.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                None => format!("{n} version(s) reprises"),
+            })
+            .map_err(|e| e.to_string());
+        let _ = tx.send(Msg::Restored(result));
+    })
+}
+
 /// Ressort un document de la corbeille : sa dernière version sauvegardée.
 pub fn untrash(ctx: &egui::Context, root: PathBuf, rel: String) -> Job {
     spawn(ctx, false, "Restauration…", move |tx| {
@@ -1057,6 +1083,10 @@ pub fn restore(
     spawn(ctx, false, "Retour à la version…", move |tx| {
         let result = (|| -> Result<String, String> {
             let store = Store::open(&root).ok_or("historique introuvable")?;
+            // Avant tout (même la sauvegarde automatique) : Word écraserait la version remise.
+            if gitword_core::is_open_in_word(&root.join(&rel)) {
+                return Err(gitword_store::Error::OpenInWord(rel.clone()).to_string());
+            }
             if modified {
                 let scan = scan_word_files(&root, &mut |_| {}).map_err(|e| e.to_string())?;
                 let names: Vec<String> = scan
