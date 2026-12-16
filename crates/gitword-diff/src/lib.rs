@@ -8,6 +8,9 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
+mod tracked;
+pub use tracked::tracked_changes;
+
 /// Un paragraphe du document, tel qu'on le compare.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Para {
@@ -149,6 +152,95 @@ pub fn paragraphs_indexed(document_xml: &[u8]) -> (Vec<Para>, Vec<usize>) {
         buf.clear();
     }
     (out, slots)
+}
+
+/// Les commentaires de `word/comments.xml`, un par ligne : « Auteur : texte ».
+pub fn comments(comments_xml: &[u8]) -> Vec<Para> {
+    let mut reader = Reader::from_reader(comments_xml);
+    reader.config_mut().trim_text(false);
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    let mut cur: Option<(String, String)> = None;
+    let mut in_text = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match e.name().as_ref() {
+                "w:comment" => {
+                    let author = e
+                        .try_get_attribute("w:author")
+                        .ok()
+                        .flatten()
+                        .and_then(|a| {
+                            quick_xml::escape::unescape(&a.value)
+                                .ok()
+                                .map(|v| v.into_owned())
+                        })
+                        .unwrap_or_default();
+                    cur = Some((author, String::new()));
+                }
+                "w:t" => in_text = true,
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => {
+                if let (Some((_, t)), "w:tab" | "w:br") = (&mut cur, e.name().as_ref()) {
+                    t.push(' ');
+                }
+            }
+            Ok(Event::End(e)) => match e.name().as_ref() {
+                "w:t" => in_text = false,
+                "w:p" => {
+                    if let Some((_, t)) = &mut cur
+                        && !t.ends_with(' ')
+                        && !t.is_empty()
+                    {
+                        t.push(' ');
+                    }
+                }
+                "w:comment" => {
+                    if let Some((author, text)) = cur.take() {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            out.push(Para {
+                                text: if author.is_empty() {
+                                    text.to_string()
+                                } else {
+                                    format!("{author} : {text}")
+                                },
+                                in_table: false,
+                                images: 0,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Text(t)) if in_text => {
+                if let Some((_, s)) = &mut cur {
+                    s.push_str(&t.into_inner());
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_text => {
+                if let Some((_, s)) = &mut cur {
+                    if let Ok(Some(c)) = r.resolve_char_ref() {
+                        s.push(c);
+                    } else {
+                        s.push_str(match r.into_inner().as_ref() {
+                            "amp" => "&",
+                            "lt" => "<",
+                            "gt" => ">",
+                            "quot" => "\"",
+                            "apos" => "'",
+                            _ => "",
+                        });
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
 }
 
 /// Les paragraphes qui diffèrent : (positions dans `old` retirées ou modifiées,
@@ -316,6 +408,8 @@ pub enum Row {
     },
     /// Paragraphes identiques repliés.
     Skipped(usize),
+    /// Titre d'une autre partie du document comparée à la suite (en-têtes, commentaires).
+    Section(String),
 }
 
 /// Le résumé chiffré des changements.
@@ -550,6 +644,14 @@ mod tests {
         assert!(out.contains("<w:p><w:r><w:t>Trois"));
         // Le texte relu est identique.
         assert_eq!(super::paragraphs(out.as_bytes()), paras);
+    }
+
+    #[test]
+    fn lit_les_commentaires() {
+        let xml = br#"<w:comments><w:comment w:id="0" w:author="Marie &amp; Co"><w:p><w:r><w:t>A revoir</w:t></w:r></w:p><w:p><w:r><w:t>vite</w:t></w:r></w:p></w:comment><w:comment w:id="1" w:author="Paul"><w:p/></w:comment></w:comments>"#;
+        let c = super::comments(xml);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].text, "Marie & Co : A revoir vite");
     }
 
     #[test]
